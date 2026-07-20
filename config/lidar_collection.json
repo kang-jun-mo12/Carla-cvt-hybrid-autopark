@@ -1,0 +1,93 @@
+{
+  "lidar_enabled": false,
+  "rgb": {
+    "avm_width": 400,
+    "avm_height": 300,
+    "avm_fov": 100,
+    "png_compression": 1
+  },
+  "simulation": {
+    "synchronous_mode": true,
+    "fixed_delta_seconds": 0.05,
+    "sensor_wait_timeout_s": 1.0
+  },
+  "lidar_blueprint": "sensor.lidar.ray_cast",
+  "lidar_transform": {
+    "x": 0.0,
+    "y": 0.0,
+    "z": 1.35,
+    "pitch": 0.0,
+    "yaw": 0.0,
+    "roll": 0.0
+  },
+  "lidar_channels": 128,
+  "lidar_range": 36.0,
+  "lidar_points_per_second": 1280000,
+  "lidar_rotation_frequency": 20.0,
+  "lidar_upper_fov": 8.0,
+  "lidar_lower_fov": -50.0,
+  "lidar_horizontal_fov": 360.0,
+  "lidar_sensor_tick": 0.05,
+  "lidar_noise_stddev": 0.0,
+  "lidar_dropoff": {
+    "dropoff_general_rate": 0.0,
+    "dropoff_intensity_limit": 1.0,
+    "dropoff_zero_intensity": 0.0
+  },
+  "lidar_save_raw": false,
+  "lidar_save_bev": false,
+  "lidar_save_sparse_depth": false,
+  "bev_bounds": {
+    "x_min": -10.0,
+    "x_max": 10.0,
+    "y_min": -10.0,
+    "y_max": 10.0,
+    "z_min": -1.0,
+    "z_max": 3.0
+  },
+  "bev_resolution": 0.1,
+  "bev_channels": [
+    "occupancy",
+    "safety_occupancy",
+    "point_density",
+    "max_height",
+    "distance_transform"
+  ],
+  "safety_margin": 0.3,
+  "ground_filter": {
+    "enabled": true,
+    "min_obstacle_z": 0.05,
+    "max_obstacle_z": 2.5
+  },
+  "ego_filter": {
+    "enabled": true,
+    "x_min": -2.8,
+    "x_max": 2.8,
+    "y_min": -1.2,
+    "y_max": 1.2,
+    "z_min": -0.5,
+    "z_max": 1.8
+  },
+  "density_norm_points": 24,
+  "distance_transform_max_m": 8.0,
+  "target_slot": {
+    "length": 5.0,
+    "width": 2.55
+  },
+  "sparse_depth": {
+    "image_width": 256,
+    "image_height": 256,
+    "min_depth_m": 0.5,
+    "max_depth_m": 12.5,
+    "num_bins": 48
+  },
+  "debug": {
+    "save_bev_png": false,
+    "save_projection_overlay": false,
+    "save_label_bev": true,
+    "save_label_projection": true,
+    "save_label_json": true,
+    "det_grid": [16, 16],
+    "save_every_n_frames": 10
+  }
+}

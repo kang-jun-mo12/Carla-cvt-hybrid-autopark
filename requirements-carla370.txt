@@ -1,0 +1,10 @@
+carla==0.9.15
+distro==1.9.0
+networkx==2.6.3
+numpy==1.18.4
+opencv-python==4.8.1.78
+pygame==2.5.2
+Shapely==1.8.5.post1
+pip==24.0
+setuptools==67.8.0
+wheel==0.42.0

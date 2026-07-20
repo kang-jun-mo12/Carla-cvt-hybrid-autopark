@@ -1,0 +1,2805 @@
+#!/usr/bin/env python
+"""Run live CARLA inference for the CAA-grid CVT parking perception model.
+
+This process runs in the CARLA Python environment. It builds the same parking
+scene and 4-camera rig as the collector, sends camera frames to the PyTorch
+worker, and displays predicted parking slots, vehicles, free slots, and BEV
+segmentation in a Pygame window. Pressing R performs one CVT inference, plans
+an exact terminal-docking Hybrid A* trajectory, and follows it in CARLA.
+"""
+
+from __future__ import print_function
+
+import argparse
+import csv
+import datetime
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from multiprocessing.connection import Client
+
+import cv2
+import numpy as np
+import pygame
+
+import carla
+import parking_data_collector as pdc
+from hybrid_astar_bev_planner import (
+    point_in_polygon,
+    vehicle_specs_from_actor,
+)
+from live_cvt_hybrid_astar import plan_live_cvt_prediction
+from carla_hybrid_path_follower import FollowerConfig, HybridPathFollower
+from lidar_static_bev import (
+    attach_object_layer_to_prediction,
+    attach_static_layer_to_prediction,
+    build_lidar_object_layer,
+    build_static_obstacle_layer,
+    overlay_environment_vehicle_lidar_points,
+)
+from camera_color_display import (
+    legacy_camera_frame_to_display_bgr,
+    legacy_camera_frame_to_display_rgb,
+)
+from carla_weather_control import (
+    available_weather_presets,
+    nearest_weather_preset_index,
+    step_weather,
+)
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+DEFAULT_CHECKPOINT_1 = os.path.join(
+    ROOT,
+    "checkpoints",
+    "caa_grid_cvt_parking_v2l_pretrained_ubuntu",
+    "best.pt",
+)
+DEFAULT_CHECKPOINT_2 = os.path.join(
+    ROOT,
+    "checkpoints",
+    "caa_grid_cvt_parking_v2l_resnet_decoder_ubuntu",
+    "best.pt",
+)
+DEFAULT_CHECKPOINT_3 = os.path.join(
+    ROOT,
+    "checkpoints",
+    "caa_grid_cvt_parking_v2l_resnet_polygiou_fixed_ubuntu",
+    "best.pt",
+)
+DEFAULT_CHECKPOINT_4 = os.path.join(
+    ROOT,
+    "checkpoints",
+    "caa_grid_cvt_parking_v2l_resnet_polygiou_newdata_ext4_ubuntu",
+    "best.pt",
+)
+DEFAULT_CHECKPOINT_5 = os.path.join(
+    ROOT,
+    "checkpoints",
+    "caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719",
+    "best.pt",
+)
+DEFAULT_CHECKPOINT = DEFAULT_CHECKPOINT_4
+DEFAULT_WORKER_PORT = 47673
+DEFAULT_AUTHKEY = b"caa-grid-cvt"
+CAMERAS = ("front", "rear", "left", "right")
+MODEL_SLOT_LABELS = {
+    "1": "v2l-base",
+    "2": "v2l-resnet-stage2",
+    "3": "v2l-resnet-stage3",
+    "4": "v2l-newdata-stage3",
+    "5": "v2l-fullweather-stage3",
+}
+BEV_CFG = {
+    "x_min": -10.0,
+    "x_max": 10.0,
+    "y_min": -10.0,
+    "y_max": 10.0,
+    "output_h": 200,
+    "output_w": 200,
+}
+CAM_LABELS = {
+    "front": "FRONT",
+    "rear": "REAR",
+    "left": "LEFT",
+    "right": "RIGHT",
+}
+CLICK_PROP_BLUEPRINTS = {
+    "box": (
+        "static.prop.box01",
+        "static.prop.box02",
+        "static.prop.box03",
+        "static.prop.creasedbox01",
+        "static.prop.creasedbox02",
+        "static.prop.creasedbox03",
+    ),
+    "cone": (
+        "static.prop.trafficcone01",
+        "static.prop.trafficcone02",
+        "static.prop.constructioncone",
+    ),
+    "plant": (
+        "static.prop.plantpot01",
+        "static.prop.plantpot02",
+        "static.prop.plantpot03",
+        "static.prop.plantpot04",
+        "static.prop.plantpot05",
+        "static.prop.plantpot06",
+        "static.prop.plantpot07",
+        "static.prop.plantpot08",
+    ),
+}
+
+
+def default_windows_worker_python():
+    for rel in (
+        os.path.join(".venv-train311", "Scripts", "python.exe"),
+        os.path.join(".venv", "Scripts", "python.exe"),
+    ):
+        path = os.path.join(ROOT, rel)
+        if os.path.exists(path):
+            return path
+    return sys.executable
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=2000)
+    parser.add_argument("--town", default="Town05")
+    parser.add_argument("--no-load-world", action="store_true")
+    parser.add_argument("--fps", type=int, default=20)
+    parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--checkpoint-1", default=DEFAULT_CHECKPOINT_1)
+    parser.add_argument("--checkpoint-2", default=DEFAULT_CHECKPOINT_2)
+    parser.add_argument("--checkpoint-3", default=DEFAULT_CHECKPOINT_3)
+    parser.add_argument("--checkpoint-4", default=DEFAULT_CHECKPOINT_4)
+    parser.add_argument("--checkpoint-5", default=DEFAULT_CHECKPOINT_5)
+    parser.add_argument("--worker-mode", choices=("wsl", "windows"), default="wsl")
+    parser.add_argument("--wsl-distro", default="Ubuntu-24.04")
+    parser.add_argument("--wsl-user", default="root")
+    parser.add_argument("--worker-python", default="/root/.venvs/carla-cvae/bin/python")
+    parser.add_argument("--windows-worker-python", default=default_windows_worker_python())
+    parser.add_argument("--worker-host", default="127.0.0.1")
+    parser.add_argument("--worker-bind-host", default="")
+    parser.add_argument("--worker-port", type=int, default=DEFAULT_WORKER_PORT)
+    parser.add_argument("--worker-device", default="auto")
+    parser.add_argument("--authkey", default=DEFAULT_AUTHKEY.decode("ascii"))
+    parser.add_argument("--no-auto-start-worker", action="store_true")
+    parser.add_argument("--continuous-inference", action="store_true")
+    parser.add_argument("--infer-every", type=int, default=2)
+    parser.add_argument("--score-threshold", type=float, default=0.18)
+    parser.add_argument("--parking-threshold", type=float, default=0.22)
+    parser.add_argument("--vehicle-threshold", type=float, default=0.18)
+    parser.add_argument("--nms-iou", type=float, default=0.18)
+    parser.add_argument("--top-k", type=int, default=48)
+    parser.add_argument("--seg-threshold", type=float, default=0.50)
+    parser.add_argument("--min-parking-support", type=float, default=0.0)
+    parser.add_argument("--min-vehicle-support", type=float, default=0.0)
+    parser.add_argument("--occupancy-overlap", type=float, default=0.06)
+    parser.add_argument("--seg-fallback", dest="no_seg_fallback", action="store_false")
+    parser.add_argument("--no-seg-fallback", dest="no_seg_fallback", action="store_true")
+    parser.add_argument("--seg-fallback-threshold", type=float, default=0.60)
+    parser.add_argument("--seg-fallback-min-mean", type=float, default=0.62)
+    parser.add_argument("--seg-fallback-min-area", type=float, default=3.0)
+    parser.add_argument("--seg-fallback-max-area", type=float, default=34.0)
+    parser.add_argument("--seg-fallback-max-candidates", type=int, default=8)
+    parser.add_argument("--seg-fallback-merge-overlap", type=float, default=0.18)
+    parser.add_argument("--seg-fallback-vehicle-overlap", type=float, default=0.10)
+    parser.add_argument("--seg-refine", dest="no_seg_refine", action="store_false")
+    parser.add_argument("--no-seg-refine", dest="no_seg_refine", action="store_true")
+    parser.add_argument("--seg-refine-threshold", type=float, default=0.50)
+    parser.add_argument("--seg-refine-grow-ratio", type=float, default=1.35)
+    parser.add_argument("--seg-refine-min-support", type=float, default=0.45)
+    parser.add_argument("--seg-refine-max-area", type=float, default=34.0)
+    parser.add_argument("--no-shape-filter", action="store_true")
+    parser.add_argument("--no-spawn-parked", action="store_true")
+    parser.add_argument("--no-show-oracle", action="store_true")
+    parser.add_argument("--no-topdown-window", action="store_true")
+    parser.add_argument("--no-lidar-static", action="store_true")
+    parser.add_argument("--lidar-static-min-z", type=float, default=0.08)
+    parser.add_argument("--lidar-static-max-z", type=float, default=2.80)
+    parser.add_argument(
+        "--lidar-static-min-component-points",
+        type=int,
+        default=3,
+    )
+    parser.add_argument(
+        "--lidar-static-safety-margin-m",
+        type=float,
+        default=0.10,
+    )
+    parser.add_argument(
+        "--lidar-static-slot-min-cells",
+        type=int,
+        default=6,
+    )
+    parser.add_argument("--no-hybrid-path", action="store_true")
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=12000.0)
+    parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
+    parser.add_argument("--auto-reverse-speed-kmh", type=float, default=5.0)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=1.5)
+    parser.add_argument("--log-dir", default=os.path.join(ROOT, "run-logs"))
+    parser.set_defaults(no_seg_fallback=True, no_seg_refine=True)
+    return parser.parse_args()
+
+
+def shell_quote(value):
+    return "'" + str(value).replace("'", "'\"'\"'") + "'"
+
+
+def windows_to_wsl_path(path):
+    path = os.path.abspath(path)
+    drive, tail = os.path.splitdrive(path)
+    if not drive:
+        return path.replace("\\", "/")
+    drive_letter = drive[0].lower()
+    tail = tail.replace("\\", "/").lstrip("/")
+    return "/mnt/{}/{}".format(drive_letter, tail)
+
+
+def abs_checkpoint_path(path):
+    if os.path.isabs(path):
+        return path
+    return os.path.abspath(os.path.join(ROOT, path))
+
+
+def checkpoint_for_worker(args, checkpoint):
+    checkpoint = abs_checkpoint_path(checkpoint)
+    if args.worker_mode == "wsl":
+        return windows_to_wsl_path(checkpoint)
+    return checkpoint
+
+
+def model_presets_from_args(args):
+    return {
+        "1": {
+            "label": MODEL_SLOT_LABELS["1"],
+            "checkpoint": abs_checkpoint_path(args.checkpoint_1),
+        },
+        "2": {
+            "label": MODEL_SLOT_LABELS["2"],
+            "checkpoint": abs_checkpoint_path(args.checkpoint_2),
+        },
+        "3": {
+            "label": MODEL_SLOT_LABELS["3"],
+            "checkpoint": abs_checkpoint_path(args.checkpoint_3),
+        },
+        "4": {
+            "label": MODEL_SLOT_LABELS["4"],
+            "checkpoint": abs_checkpoint_path(args.checkpoint_4),
+        },
+        "5": {
+            "label": MODEL_SLOT_LABELS["5"],
+            "checkpoint": abs_checkpoint_path(args.checkpoint_5),
+        },
+    }
+
+
+def model_slot_for_checkpoint(checkpoint, presets):
+    checkpoint = os.path.normcase(os.path.abspath(checkpoint))
+    for slot, info in presets.items():
+        if checkpoint == os.path.normcase(os.path.abspath(info["checkpoint"])):
+            return slot
+    return "?"
+
+
+def format_model_label(slot, presets):
+    info = presets.get(str(slot))
+    if info is None:
+        return "custom"
+    return "{}:{}".format(slot, info["label"])
+
+
+def load_worker_model(conn, args, presets, slot):
+    slot = str(slot)
+    if slot not in presets:
+        raise ValueError("unknown model slot {}".format(slot))
+    info = presets[slot]
+    checkpoint = abs_checkpoint_path(info["checkpoint"])
+    if not os.path.exists(checkpoint):
+        raise FileNotFoundError("model {} checkpoint not found: {}".format(slot, checkpoint))
+    conn.send(
+        {
+            "cmd": "load",
+            "slot": slot,
+            "label": info["label"],
+            "checkpoint": checkpoint_for_worker(args, checkpoint),
+        }
+    )
+    reply = conn.recv()
+    if not reply.get("ok"):
+        raise RuntimeError(reply.get("error", reply))
+    return reply
+
+
+def start_worker(args):
+    if args.no_auto_start_worker:
+        return None
+    script = os.path.join(ROOT, "scripts", "caa_grid_cvt_parking_inference_worker.py")
+    checkpoint = abs_checkpoint_path(args.checkpoint)
+    if not os.path.exists(checkpoint):
+        raise FileNotFoundError("checkpoint not found: {}".format(checkpoint))
+    if not os.path.isdir(args.log_dir):
+        os.makedirs(args.log_dir)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = os.path.join(args.log_dir, "caa_grid_cvt_worker_{}.out.log".format(stamp))
+    err_path = os.path.join(args.log_dir, "caa_grid_cvt_worker_{}.err.log".format(stamp))
+    common = [
+        "--checkpoint",
+        checkpoint,
+        "--host",
+        args.worker_bind_host or ("0.0.0.0" if args.worker_mode == "wsl" else args.worker_host),
+        "--port",
+        str(args.worker_port),
+        "--device",
+        args.worker_device,
+        "--authkey",
+        args.authkey,
+        "--score-threshold",
+        str(args.score_threshold),
+        "--parking-threshold",
+        str(args.parking_threshold),
+        "--vehicle-threshold",
+        str(args.vehicle_threshold),
+        "--top-k",
+        str(args.top_k),
+        "--nms-iou",
+        str(args.nms_iou),
+        "--seg-threshold",
+        str(args.seg_threshold),
+        "--min-parking-support",
+        str(args.min_parking_support),
+        "--min-vehicle-support",
+        str(args.min_vehicle_support),
+        "--occupancy-overlap",
+        str(args.occupancy_overlap),
+        "--seg-fallback-threshold",
+        str(args.seg_fallback_threshold),
+        "--seg-fallback-min-mean",
+        str(args.seg_fallback_min_mean),
+        "--seg-fallback-min-area",
+        str(args.seg_fallback_min_area),
+        "--seg-fallback-max-area",
+        str(args.seg_fallback_max_area),
+        "--seg-fallback-max-candidates",
+        str(args.seg_fallback_max_candidates),
+        "--seg-fallback-merge-overlap",
+        str(args.seg_fallback_merge_overlap),
+        "--seg-fallback-vehicle-overlap",
+        str(args.seg_fallback_vehicle_overlap),
+        "--seg-refine-threshold",
+        str(args.seg_refine_threshold),
+        "--seg-refine-grow-ratio",
+        str(args.seg_refine_grow_ratio),
+        "--seg-refine-min-support",
+        str(args.seg_refine_min_support),
+        "--seg-refine-max-area",
+        str(args.seg_refine_max_area),
+    ]
+    if args.no_shape_filter:
+        common.append("--no-shape-filter")
+    if args.no_seg_fallback:
+        common.append("--no-seg-fallback")
+    if args.no_seg_refine:
+        common.append("--no-seg-refine")
+
+    if args.worker_mode == "wsl":
+        root_wsl = windows_to_wsl_path(ROOT)
+        script_wsl = windows_to_wsl_path(script)
+        checkpoint_wsl = windows_to_wsl_path(checkpoint)
+        wsl_args = []
+        for item in common:
+            if item == checkpoint:
+                wsl_args.append(checkpoint_wsl)
+            else:
+                wsl_args.append(item)
+        cmd_line = "cd {} && {} {}".format(
+            shell_quote(root_wsl),
+            shell_quote(args.worker_python),
+            " ".join(shell_quote(x) for x in [script_wsl] + wsl_args),
+        )
+        cmd = [
+            "wsl.exe",
+            "-d",
+            args.wsl_distro,
+            "--user",
+            args.wsl_user,
+            "--",
+            "bash",
+            "-lc",
+            cmd_line,
+        ]
+    else:
+        python_exe = args.windows_worker_python
+        cmd = [python_exe, script] + common
+
+    out = open(out_path, "w")
+    err = open(err_path, "w")
+    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=err)
+    print("[worker] started pid={} stdout={} stderr={}".format(proc.pid, out_path, err_path), flush=True)
+    return proc
+
+
+def connect_worker(args, timeout_s=120.0):
+    deadline = time.time() + float(timeout_s)
+    last_error = None
+    while time.time() < deadline:
+        try:
+            conn = Client((args.worker_host, args.worker_port), authkey=args.authkey.encode("utf-8"))
+            conn.send({"cmd": "ping"})
+            reply = conn.recv()
+            if reply.get("ok"):
+                print("[worker] connected: {}".format(reply), flush=True)
+                camera = reply.get("camera") or {}
+                width = int(camera.get("width", pdc.AVM_WIDTH))
+                height = int(camera.get("height", pdc.AVM_HEIGHT))
+                fov = float(camera.get("fov", float(pdc.AVM_FOV)))
+                if width != int(pdc.AVM_WIDTH) or height != int(pdc.AVM_HEIGHT) or abs(fov - float(pdc.AVM_FOV)) > 1e-4:
+                    print(
+                        "[calibration-warning] worker camera={}x{} fov={} collector camera={}x{} fov={}".format(
+                            width,
+                            height,
+                            fov,
+                            pdc.AVM_WIDTH,
+                            pdc.AVM_HEIGHT,
+                            pdc.AVM_FOV,
+                        ),
+                        flush=True,
+                    )
+                return conn
+            last_error = RuntimeError(reply)
+        except Exception as exc:
+            last_error = exc
+            time.sleep(1.0)
+    raise RuntimeError("failed to connect worker: {}".format(last_error))
+
+
+def manual_control(vehicle, control, keys):
+    vel = vehicle.get_velocity()
+    speed_now = 3.6 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+    if keys[pygame.K_s]:
+        control.reverse = True
+        control.throttle = 0.0 if speed_now >= pdc.MAX_REV_KMH else 0.6
+        control.brake = 0.3 if speed_now >= pdc.MAX_REV_KMH else 0.0
+    elif keys[pygame.K_w]:
+        control.reverse = False
+        control.throttle = 0.0 if speed_now >= pdc.MAX_FWD_KMH else 0.6
+        control.brake = 0.3 if speed_now >= pdc.MAX_FWD_KMH else 0.0
+    else:
+        control.throttle = 0.0
+        control.brake = 0.0
+    if keys[pygame.K_SPACE]:
+        control.throttle = 0.0
+        control.brake = 1.0
+    control.steer = -0.5 if keys[pygame.K_a] else 0.5 if keys[pygame.K_d] else 0.0
+    control.hand_brake = False
+    control.manual_gear_shift = False
+    return control
+
+
+def apply_speed_guard(vehicle, control):
+    vel = vehicle.get_velocity()
+    speed_now = 3.6 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+    limit = pdc.MAX_REV_KMH if control.reverse else pdc.MAX_FWD_KMH
+    if speed_now >= limit and control.throttle > 0.0:
+        control.throttle = 0.0
+        control.brake = max(control.brake, 0.25)
+    return control
+
+
+def vehicle_speed_kmh(vehicle):
+    vel = vehicle.get_velocity()
+    return 3.6 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+
+
+def wait_for_camera_frame(target_frame, buffers, timeout_s=1.5):
+    deadline = time.time() + float(timeout_s)
+    while time.time() < deadline:
+        ready = True
+        for name in CAMERAS:
+            frame = buffers[name][1]
+            if buffers[name][0] is None or frame is None or int(frame) < int(target_frame):
+                ready = False
+                break
+        if ready:
+            return True
+        time.sleep(0.002)
+    return all(buffers[name][0] is not None for name in CAMERAS)
+
+
+def stack_camera_frames(buffers):
+    frames = []
+    for name in CAMERAS:
+        frame = buffers[name][0]
+        if frame is None:
+            raise RuntimeError("missing camera {}".format(name))
+        if frame.shape[0] != int(pdc.AVM_HEIGHT) or frame.shape[1] != int(pdc.AVM_WIDTH):
+            frame = cv2.resize(frame, (int(pdc.AVM_WIDTH), int(pdc.AVM_HEIGHT)), interpolation=cv2.INTER_LINEAR)
+        frames.append(frame.astype(np.uint8, copy=False))
+    return np.stack(frames, axis=0)
+
+
+SEMANTIC_LIDAR_DTYPE = np.dtype(
+    [
+        ("x", np.float32),
+        ("y", np.float32),
+        ("z", np.float32),
+        ("cos_incidence", np.float32),
+        ("object_idx", np.uint32),
+        ("object_tag", np.uint32),
+    ]
+)
+
+
+def spawn_static_semantic_lidar(world, bp_lib, vehicle, cfg):
+    """Attach one 360-degree semantic LiDAR using the collector calibration."""
+    bp = bp_lib.find("sensor.lidar.ray_cast_semantic")
+    attributes = {
+        "channels": cfg.get("lidar_channels", 128),
+        "range": cfg.get("lidar_range", 36.0),
+        "points_per_second": cfg.get(
+            "lidar_points_per_second",
+            1280000,
+        ),
+        "rotation_frequency": cfg.get(
+            "lidar_rotation_frequency",
+            20.0,
+        ),
+        "upper_fov": cfg.get("lidar_upper_fov", 8.0),
+        "lower_fov": cfg.get("lidar_lower_fov", -50.0),
+        "horizontal_fov": cfg.get("lidar_horizontal_fov", 360.0),
+        "sensor_tick": cfg.get("lidar_sensor_tick", 0.05),
+    }
+    for name, value in attributes.items():
+        pdc.set_bp_attr_if_present(bp, name, value)
+    transform = pdc.carla_transform_from_config(cfg["lidar_transform"])
+    sensor = world.spawn_actor(
+        bp,
+        transform,
+        attach_to=vehicle,
+    )
+    return sensor, transform
+
+
+def make_static_semantic_lidar_callback(buffer):
+    def on_lidar(measurement):
+        records = np.frombuffer(
+            measurement.raw_data,
+            dtype=SEMANTIC_LIDAR_DTYPE,
+        )
+        points = np.column_stack(
+            (
+                records["x"],
+                records["y"],
+                records["z"],
+                records["cos_incidence"],
+            )
+        ).astype(np.float32, copy=False)
+        # Assign one complete dictionary atomically so the synchronous main
+        # loop can never pair points from one frame with tags from another.
+        buffer["sample"] = {
+            "points": points.copy(),
+            "semantic_tags": records["object_tag"].astype(
+                np.int32,
+                copy=True,
+            ),
+            "object_indices": records["object_idx"].astype(
+                np.uint32,
+                copy=True,
+            ),
+            "carla_frame": int(measurement.frame),
+            "timestamp": float(measurement.timestamp),
+            "point_count": int(len(records)),
+        }
+
+    return on_lidar
+
+
+def set_semantic_lidar_enabled(sensor, enabled, callback, buffer):
+    """Start or stop the live semantic LiDAR and clear stale samples."""
+    if sensor is None:
+        raise RuntimeError("semantic LiDAR sensor is unavailable")
+    buffer["sample"] = None
+    if bool(enabled):
+        sensor.listen(callback)
+        return True
+    sensor.stop()
+    return False
+
+
+def wait_for_lidar_sample(target_frame, buffer, timeout_s=1.0):
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    latest = None
+    while time.monotonic() <= deadline:
+        sample = buffer.get("sample")
+        if sample is not None:
+            latest = sample
+            frame = int(sample.get("carla_frame", -1))
+            if frame >= int(target_frame):
+                return sample, frame == int(target_frame)
+        time.sleep(0.001)
+    return latest, False
+
+
+def semantic_lidar_actor_id_sets(
+    world,
+    ego_vehicle=None,
+    known_vehicles=None,
+    known_pedestrians=None,
+):
+    """Collect live actor IDs used to correct semantic LiDAR mislabels."""
+    vehicle_ids = {
+        int(actor.id)
+        for actor in (known_vehicles or [])
+        if getattr(actor, "is_alive", True)
+    }
+    pedestrian_ids = {
+        int(actor.id)
+        for actor in (known_pedestrians or [])
+        if getattr(actor, "is_alive", True)
+    }
+    try:
+        actors = world.get_actors()
+        vehicle_ids.update(
+            int(actor.id)
+            for actor in actors.filter("vehicle.*")
+            if getattr(actor, "is_alive", True)
+        )
+        pedestrian_ids.update(
+            int(actor.id)
+            for actor in actors.filter("walker.pedestrian.*")
+            if getattr(actor, "is_alive", True)
+        )
+    except Exception:
+        pass
+    if ego_vehicle is not None:
+        vehicle_ids.discard(int(ego_vehicle.id))
+    return vehicle_ids, pedestrian_ids
+
+
+def lidar_layer_for_sample(
+    sample,
+    lidar_transform,
+    args,
+    vehicle_object_ids=None,
+    pedestrian_object_ids=None,
+    environment_vehicle_boxes_ego=None,
+):
+    if sample is None or lidar_transform is None:
+        return None
+    points_ego = pdc.lidar_points_to_ego(
+        sample.get("points"),
+        lidar_transform,
+    )
+    static_layer = build_static_obstacle_layer(
+        points_ego,
+        sample.get("semantic_tags"),
+        pdc.LIDAR_CONFIG,
+        min_z=float(args.lidar_static_min_z),
+        max_z=float(args.lidar_static_max_z),
+        min_component_points=int(
+            args.lidar_static_min_component_points
+        ),
+        safety_margin_m=float(
+            args.lidar_static_safety_margin_m
+        ),
+        ego_filter=pdc.LIDAR_CONFIG.get("ego_filter", {}),
+        frame=sample.get("carla_frame"),
+        timestamp=sample.get("timestamp"),
+    )
+    static_layer["all_objects"] = build_lidar_object_layer(
+        points_ego,
+        sample.get("semantic_tags"),
+        pdc.LIDAR_CONFIG,
+        object_indices=sample.get("object_indices"),
+        vehicle_object_ids=vehicle_object_ids,
+        pedestrian_object_ids=pedestrian_object_ids,
+        min_z=float(args.lidar_static_min_z),
+        max_z=float(args.lidar_static_max_z),
+        min_component_points=int(
+            args.lidar_static_min_component_points
+        ),
+        safety_margin_m=float(
+            args.lidar_static_safety_margin_m
+        ),
+        ego_filter=pdc.LIDAR_CONFIG.get("ego_filter", {}),
+        frame=sample.get("carla_frame"),
+        timestamp=sample.get("timestamp"),
+    )
+    # Vehicle LiDAR returns remain in category_labels for the orange display,
+    # but CVT vehicle polygons are the sole vehicle collision source.  Remove
+    # actor-reclassified parked-car returns from the legacy static mask too,
+    # otherwise that parallel layer would silently reintroduce them.
+    nonvehicle = static_layer["all_objects"]
+    static_layer["occupancy"] = np.minimum(
+        np.asarray(static_layer["occupancy"], dtype=np.uint8),
+        np.asarray(
+            nonvehicle["nonvehicle_occupancy"],
+            dtype=np.uint8,
+        ),
+    )
+    static_layer["safety_occupancy"] = np.minimum(
+        np.asarray(
+            static_layer["safety_occupancy"],
+            dtype=np.uint8,
+        ),
+        np.asarray(
+            nonvehicle["nonvehicle_safety_occupancy"],
+            dtype=np.uint8,
+        ),
+    )
+    static_layer["static_cell_count"] = int(
+        np.count_nonzero(static_layer["occupancy"])
+    )
+    static_layer["safety_cell_count"] = int(
+        np.count_nonzero(static_layer["safety_occupancy"])
+    )
+    (
+        static_layer["all_objects"]["category_labels"],
+        environment_overlay_summary,
+    ) = overlay_environment_vehicle_lidar_points(
+        static_layer["all_objects"]["category_labels"],
+        points_ego,
+        environment_vehicle_boxes_ego,
+        pdc.LIDAR_CONFIG,
+        min_z=float(args.lidar_static_min_z),
+        max_z=float(args.lidar_static_max_z),
+        ego_filter=pdc.LIDAR_CONFIG.get("ego_filter", {}),
+    )
+    static_layer["all_objects"].update(environment_overlay_summary)
+    return static_layer
+
+
+def environment_vehicle_boxes_in_ego(
+    environment_vehicle_objects,
+    ego_transform,
+):
+    boxes = []
+    if ego_transform is None:
+        return boxes
+    for environment_object in environment_vehicle_objects or []:
+        try:
+            box_world = (
+                pdc.environment_object_bbox_world_points(
+                    environment_object
+                )
+            )
+            box_ego = pdc.inverse_transform_points(
+                np.asarray(box_world, dtype=np.float32),
+                ego_transform,
+            )
+            boxes.append(box_ego)
+        except Exception:
+            continue
+    return boxes
+
+
+def blit_cam(screen, font, buf, x, y, w, h, label):
+    if buf is None:
+        pygame.draw.rect(screen, (15, 15, 15), (x, y, w, h))
+    else:
+        resized = cv2.resize(buf, (w, h), interpolation=cv2.INTER_LINEAR)
+        rgb = legacy_camera_frame_to_display_rgb(resized)
+        surf = pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
+        screen.blit(surf, (x, y))
+    screen.blit(font.render(label, True, (245, 235, 120)), (x + 8, y + 8))
+
+
+def bev_to_pixel(point, rect):
+    x, y = float(point[0]), float(point[1])
+    left, top, width, height = rect
+    u = left + (y - BEV_CFG["y_min"]) / (BEV_CFG["y_max"] - BEV_CFG["y_min"]) * width
+    v = top + (BEV_CFG["x_max"] - x) / (BEV_CFG["x_max"] - BEV_CFG["x_min"]) * height
+    return int(round(u)), int(round(v))
+
+
+def pixel_to_bev(point, rect):
+    px, py = float(point[0]), float(point[1])
+    left, top, width, height = rect
+    y = BEV_CFG["y_min"] + (px - float(left)) / max(1.0, float(width)) * (
+        BEV_CFG["y_max"] - BEV_CFG["y_min"]
+    )
+    x = BEV_CFG["x_max"] - (py - float(top)) / max(1.0, float(height)) * (
+        BEV_CFG["x_max"] - BEV_CFG["x_min"]
+    )
+    return float(x), float(y)
+
+
+def select_clicked_free_slot(prediction, mouse_position, rect):
+    if prediction is None or not pygame.Rect(rect).collidepoint(mouse_position):
+        return None
+    point = pixel_to_bev(mouse_position, rect)
+    free_slots = [item for item in (prediction.get("free_slots") or []) if not item.get("occupied")]
+    containing = []
+    for slot in free_slots:
+        polygon = slot.get("polygon_xy") or []
+        if len(polygon) >= 3 and point_in_polygon(point, polygon):
+            center = slot.get("center_xy") or point
+            containing.append((math.hypot(point[0] - float(center[0]), point[1] - float(center[1])), slot))
+    if containing:
+        containing.sort(key=lambda item: item[0])
+        return containing[0][1]
+    nearest = []
+    for slot in free_slots:
+        center = slot.get("center_xy") or []
+        if len(center) >= 2:
+            nearest.append((math.hypot(point[0] - float(center[0]), point[1] - float(center[1])), slot))
+    if nearest:
+        nearest.sort(key=lambda item: item[0])
+        if nearest[0][0] <= 0.65:
+            return nearest[0][1]
+    return None
+
+
+def polygon_in_bev(points):
+    pts = np.asarray(points, dtype=np.float32).reshape((-1, 2))
+    if pts.size == 0:
+        return False
+    return bool(
+        np.max(pts[:, 0]) >= BEV_CFG["x_min"]
+        and np.min(pts[:, 0]) <= BEV_CFG["x_max"]
+        and np.max(pts[:, 1]) >= BEV_CFG["y_min"]
+        and np.min(pts[:, 1]) <= BEV_CFG["y_max"]
+    )
+
+
+def draw_polygon(screen, rect, points, color, width=2, fill=None):
+    pts = [bev_to_pixel(p, rect) for p in points]
+    if len(pts) < 3:
+        return
+    if fill is not None:
+        pygame.draw.polygon(screen, fill, pts)
+    pygame.draw.lines(screen, color, True, pts, width)
+
+
+def draw_dashed_line(screen, color, start, end, width=2, dash_px=9, gap_px=6):
+    sx, sy = float(start[0]), float(start[1])
+    ex, ey = float(end[0]), float(end[1])
+    dx, dy = ex - sx, ey - sy
+    length = math.hypot(dx, dy)
+    if length < 1.0:
+        return
+    ux, uy = dx / length, dy / length
+    pos = 0.0
+    while pos < length:
+        dash_end = min(length, pos + float(dash_px))
+        p1 = (int(round(sx + ux * pos)), int(round(sy + uy * pos)))
+        p2 = (int(round(sx + ux * dash_end)), int(round(sy + uy * dash_end)))
+        pygame.draw.line(screen, color, p1, p2, width)
+        pos += float(dash_px + gap_px)
+
+
+def draw_hybrid_plan(screen, font, rect, plan):
+    if not plan:
+        return
+    target = plan.get("target_slot") or {}
+    target_poly = target.get("polygon_xy")
+    if target_poly:
+        draw_polygon(screen, rect, target_poly, (80, 210, 255), width=2)
+
+    rear_points = plan.get("rear_path_xy") or []
+    if len(rear_points) >= 2:
+        for idx in range(1, len(rear_points)):
+            draw_dashed_line(
+                screen,
+                (205, 210, 225),
+                bev_to_pixel(rear_points[idx - 1], rect),
+                bev_to_pixel(rear_points[idx], rect),
+                width=1,
+                dash_px=5,
+                gap_px=5,
+            )
+
+    points = plan.get("path_xy") or []
+    if len(points) >= 2:
+        states = plan.get("states") or []
+        trajectory = plan.get("trajectory") or []
+        profile = plan.get("trajectory_profile") or {}
+        profile_max = max(0.1, float(profile.get("max_target_speed_kmh", 0.0)))
+        for idx in range(1, len(points)):
+            direction = 1
+            if idx < len(states) and len(states[idx]) >= 4:
+                direction = int(states[idx][3])
+            planned_speed = 0.0
+            if idx < len(trajectory):
+                planned_speed = abs(float(trajectory[idx].get("target_speed_kmh", 0.0)))
+            speed_ratio = max(0.0, min(1.0, planned_speed / profile_max))
+            if direction >= 0:
+                color = (35, int(125 + 105 * speed_ratio), int(155 + 100 * speed_ratio))
+            else:
+                color = (int(165 + 90 * speed_ratio), int(90 + 80 * speed_ratio), 55)
+            pygame.draw.line(
+                screen,
+                color,
+                bev_to_pixel(points[idx - 1], rect),
+                bev_to_pixel(points[idx], rect),
+                4,
+            )
+        pygame.draw.circle(screen, (255, 245, 80), bev_to_pixel(points[0], rect), 5)
+        pygame.draw.circle(screen, (255, 95, 210), bev_to_pixel(points[-1], rect), 6)
+        if profile:
+            profile_text = "TRAJ vmax={:.1f}km/h ETA={:.1f}s a={:.1f}/d={:.1f} thin=rear".format(
+                float(profile.get("max_target_speed_kmh", 0.0)),
+                float(profile.get("duration_s", 0.0)),
+                float(profile.get("max_acceleration_mps2", 0.0)),
+                float(profile.get("max_deceleration_mps2", 0.0)),
+            )
+            screen.blit(
+                font.render(profile_text, True, (170, 225, 255)),
+                (rect[0] + 8, rect[1] + rect[3] - 44),
+            )
+    else:
+        preview_points = plan.get("preview_path_xy") or []
+        if len(preview_points) >= 2:
+            preview_states = plan.get("states") or []
+            for idx in range(1, len(preview_points)):
+                direction = 1
+                if idx < len(preview_states) and len(preview_states[idx]) >= 4:
+                    direction = int(preview_states[idx][3])
+                preview_color = (255, 205, 80) if direction >= 0 else (255, 145, 60)
+                draw_dashed_line(
+                    screen,
+                    preview_color,
+                    bev_to_pixel(preview_points[idx - 1], rect),
+                    bev_to_pixel(preview_points[idx], rect),
+                    width=2,
+                )
+            pygame.draw.circle(screen, (255, 235, 120), bev_to_pixel(preview_points[0], rect), 4)
+            pygame.draw.circle(screen, (255, 130, 70), bev_to_pixel(preview_points[-1], rect), 5)
+
+    message = str(plan.get("message", ""))
+    if message:
+        prefix = "TRACK" if plan.get("trackable") else "PREVIEW"
+        color = (70, 235, 255) if plan.get("ok") else (255, 180, 80)
+        screen.blit(
+            font.render("A* {}: {}".format(prefix, message[:34]), True, color),
+            (rect[0] + 8, rect[1] + rect[3] - 24),
+        )
+
+
+def make_seg_surface(seg_mask, size):
+    if seg_mask is None:
+        return None
+    mask = np.asarray(seg_mask)
+    if mask.ndim != 3 or mask.shape[0] < 2:
+        return None
+    h, w = mask.shape[1], mask.shape[2]
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    parking = mask[0] > 0
+    vehicle = mask[1] > 0
+    rgb[parking] = (40, 170, 80)
+    rgb[vehicle] = (220, 65, 55)
+    surf = pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
+    surf = pygame.transform.smoothscale(surf, (size, size))
+    surf.set_alpha(80)
+    return surf
+
+
+def make_lidar_static_surface(mask, size):
+    if mask is None:
+        return None
+    occupancy = np.asarray(mask, dtype=np.uint8)
+    if occupancy.ndim == 3:
+        occupancy = occupancy[0]
+    if occupancy.ndim != 2:
+        return None
+    h, w = occupancy.shape
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[occupancy > 0] = (255, 165, 40)
+    surf = pygame.surfarray.make_surface(
+        np.transpose(rgb, (1, 0, 2))
+    )
+    surf = pygame.transform.scale(surf, (size, size))
+    surf.set_colorkey((0, 0, 0))
+    surf.set_alpha(210)
+    return surf
+
+
+def make_lidar_object_surface(category_labels, size):
+    if category_labels is None:
+        return None
+    labels = np.asarray(category_labels, dtype=np.uint8)
+    if labels.ndim == 3:
+        labels = labels[0]
+    if labels.ndim != 2:
+        return None
+    h, w = labels.shape
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[labels > 0] = (255, 165, 40)
+    surf = pygame.surfarray.make_surface(
+        np.transpose(rgb, (1, 0, 2))
+    )
+    surf = pygame.transform.scale(surf, (size, size))
+    surf.set_colorkey((0, 0, 0))
+    surf.set_alpha(225)
+    return surf
+
+
+def draw_ego_vehicle_in_bev(
+    screen,
+    font,
+    rect,
+    vehicle_specs=None,
+    ego_pose=(0.0, 0.0, 0.0),
+    label_rear_axle=True,
+):
+    specs = vehicle_specs or {}
+    half_length = float(specs.get("half_length", 2.3))
+    half_width = float(specs.get("half_width", 1.0))
+    x, y, yaw = (
+        float(ego_pose[0]),
+        float(ego_pose[1]),
+        float(ego_pose[2]),
+    )
+    local_polygon = np.asarray(
+        [
+            [half_length, -half_width],
+            [half_length, half_width],
+            [-half_length, half_width],
+            [-half_length, -half_width],
+        ],
+        dtype=np.float32,
+    )
+    c, s = math.cos(yaw), math.sin(yaw)
+    polygon = np.column_stack(
+        (
+            x + c * local_polygon[:, 0] - s * local_polygon[:, 1],
+            y + s * local_polygon[:, 0] + c * local_polygon[:, 1],
+        )
+    )
+    draw_polygon(
+        screen,
+        rect,
+        polygon,
+        (255, 235, 80),
+        width=3,
+        fill=(70, 68, 35),
+    )
+    rear_local_x = float(specs.get("rear_axle_x", -1.386417))
+    rear_local_y = float(specs.get("rear_axle_y", 0.000002))
+    rear_axle = (
+        x + c * rear_local_x - s * rear_local_y,
+        y + s * rear_local_x + c * rear_local_y,
+    )
+    rear_px = bev_to_pixel(rear_axle, rect)
+    pygame.draw.circle(screen, (235, 240, 255), rear_px, 4)
+    if label_rear_axle:
+        screen.blit(
+            font.render("RA", True, (235, 240, 255)),
+            (rear_px[0] + 5, rear_px[1] - 8),
+        )
+
+
+def draw_bev_grid(
+    screen,
+    font,
+    rect,
+    vehicle_specs=None,
+    draw_center_ego=True,
+):
+    left, top, width, height = rect
+    pygame.draw.rect(screen, (18, 22, 24), rect)
+    for meters in range(-10, 12, 2):
+        p1 = bev_to_pixel((meters, BEV_CFG["y_min"]), rect)
+        p2 = bev_to_pixel((meters, BEV_CFG["y_max"]), rect)
+        color = (82, 88, 90) if meters == 0 else (42, 48, 50)
+        pygame.draw.line(screen, color, p1, p2, 1)
+        p3 = bev_to_pixel((BEV_CFG["x_min"], meters), rect)
+        p4 = bev_to_pixel((BEV_CFG["x_max"], meters), rect)
+        pygame.draw.line(screen, color, p3, p4, 1)
+    pygame.draw.rect(screen, (120, 130, 130), rect, 1)
+    if draw_center_ego:
+        draw_ego_vehicle_in_bev(
+            screen,
+            font,
+            rect,
+            vehicle_specs=vehicle_specs,
+        )
+    screen.blit(font.render("+x front", True, (170, 180, 180)), (left + 8, top + 6))
+    screen.blit(font.render("+y right", True, (170, 180, 180)), (left + width - 94, top + height - 24))
+
+
+def draw_bev_panel(
+    screen,
+    font,
+    rect,
+    prediction,
+    oracle,
+    show_oracle,
+    hybrid_plan=None,
+    vehicle_specs=None,
+    selecting_slot=False,
+    selected_slot=None,
+    ego_display_pose=None,
+):
+    draw_bev_grid(
+        screen,
+        font,
+        rect,
+        vehicle_specs=vehicle_specs,
+        draw_center_ego=ego_display_pose is None,
+    )
+    if prediction is not None:
+        seg = make_seg_surface(prediction.get("seg_mask"), rect[2])
+        if seg is not None:
+            screen.blit(seg, (rect[0], rect[1]))
+        lidar_objects = make_lidar_object_surface(
+            prediction.get("lidar_object_category_labels"),
+            rect[2],
+        )
+        if lidar_objects is not None:
+            screen.blit(lidar_objects, (rect[0], rect[1]))
+        else:
+            lidar_static = make_lidar_static_surface(
+                prediction.get("lidar_static_mask"),
+                rect[2],
+            )
+            if lidar_static is not None:
+                screen.blit(lidar_static, (rect[0], rect[1]))
+
+    if prediction is not None:
+        detections = prediction.get("raw_detections") or prediction.get("detections") or []
+        for det in detections:
+            class_name = str(det.get("class", ""))
+            color = (50, 220, 95) if class_name == "parking" else (245, 70, 62)
+            draw_polygon(screen, rect, det["polygon_xy"], color, width=3)
+            px, py = bev_to_pixel(det.get("center_xy", det["polygon_xy"][0]), rect)
+            label = "{:.2f}".format(float(det.get("score", 0.0)))
+            screen.blit(font.render(label, True, color), (px + 3, py - 8))
+        for slot in prediction.get("free_slots") or []:
+            if slot.get("occupied"):
+                continue
+            color = (255, 235, 70) if slot is selected_slot else (55, 255, 125)
+            draw_polygon(screen, rect, slot.get("polygon_xy") or [], color, width=5 if slot is selected_slot else 3)
+        lidar_summary = prediction.get("lidar_object_summary") or {}
+        if lidar_summary:
+            category_points = (
+                lidar_summary.get("category_point_counts") or {}
+            )
+            reclassified = (
+                lidar_summary.get("actor_reclassified_counts") or {}
+            )
+            lidar_text = (
+                "LiDAR visible S/V/P/D={}/{}/{}/{} actor-fixed V={}"
+            ).format(
+                int(category_points.get("static", 0)),
+                int(category_points.get("vehicle", 0)),
+                int(category_points.get("pedestrian", 0)),
+                int(category_points.get("dynamic", 0)),
+                int(reclassified.get("vehicle", 0)),
+            )
+            screen.blit(
+                font.render(lidar_text, True, (65, 220, 255)),
+                (rect[0] + 8, rect[1] + 30),
+            )
+    draw_hybrid_plan(screen, font, rect, hybrid_plan)
+    if ego_display_pose is not None:
+        draw_ego_vehicle_in_bev(
+            screen,
+            font,
+            rect,
+            vehicle_specs=vehicle_specs,
+            ego_pose=ego_display_pose,
+        )
+        fixed_view_label = font.render(
+            "BEV0 FIXED | EGO MOVES",
+            True,
+            (255, 235, 90),
+        )
+        screen.blit(
+            fixed_view_label,
+            (
+                rect[0] + rect[2] - fixed_view_label.get_width() - 10,
+                rect[1] + 8,
+            ),
+        )
+    if selecting_slot:
+        prompt = "CLICK A GREEN FREE SLOT"
+        label = font.render(prompt, True, (255, 245, 80))
+        background = label.get_rect(topleft=(rect[0] + 10, rect[1] + 10)).inflate(12, 8)
+        pygame.draw.rect(screen, (20, 20, 20), background)
+        pygame.draw.rect(screen, (255, 235, 70), background, 2)
+        screen.blit(label, (rect[0] + 10, rect[1] + 10))
+
+
+def oracle_scene(vehicle, world, parked_vehicles):
+    ego_transform = vehicle.get_transform()
+    slots = []
+    for slot in pdc.build_parking_slot_specs(pdc.LIDAR_CONFIG):
+        poly_world = np.asarray(slot.get("polygon_world"), dtype=np.float32)
+        if poly_world.size == 0:
+            continue
+        ego = pdc.world_xy_to_ego_xyz(poly_world, ego_transform, z=0.0)[:, :2]
+        if polygon_in_bev(ego):
+            slots.append({"id": slot.get("slot_id", ""), "polygon_xy": ego.tolist()})
+    vehicles = []
+    try:
+        actors = pdc.collect_parking_label_vehicle_actors(
+            world,
+            ego_actor=vehicle,
+            parked_vehicles=parked_vehicles,
+            cfg=pdc.LIDAR_CONFIG,
+            ego_transform=ego_transform,
+            include_ego_bev_actors=True,
+        )
+    except Exception:
+        actors = parked_vehicles
+    for actor in actors:
+        try:
+            pts_world = pdc.actor_footprint_world_points(actor)
+            ego = pdc.inverse_transform_points(pts_world, ego_transform)[:, :2]
+        except Exception:
+            continue
+        if polygon_in_bev(ego):
+            vehicles.append({"id": getattr(actor, "id", 0), "polygon_xy": ego.tolist()})
+    return {"slots": slots, "vehicles": vehicles}
+
+
+def make_run_logger(args):
+    if not os.path.isdir(args.log_dir):
+        os.makedirs(args.log_dir)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(args.log_dir, "caa_grid_cvt_live_{}".format(stamp))
+    os.makedirs(run_dir)
+    csv_path = os.path.join(run_dir, "inference_log.csv")
+    f = open(csv_path, "w", newline="")
+    writer = csv.writer(f)
+    writer.writerow(
+        [
+            "wall_time",
+            "frame",
+            "latency_ms",
+            "raw_parking",
+            "raw_vehicle",
+            "reserved",
+            "seg_parking_px",
+            "seg_vehicle_px",
+            "lidar_frame",
+            "lidar_static_points",
+            "lidar_static_cells",
+            "lidar_blocked_slots",
+            "lidar_enabled",
+            "lidar_object_points",
+            "lidar_object_cells",
+            "lidar_vehicle_points",
+            "lidar_pedestrian_points",
+            "lidar_dynamic_points",
+            "ego_x",
+            "ego_y",
+            "ego_yaw",
+            "weather",
+            "status",
+        ]
+    )
+    f.flush()
+    with open(os.path.join(run_dir, "args.json"), "w") as jf:
+        json.dump(vars(args), jf, indent=2)
+    print("[log] {}".format(csv_path), flush=True)
+    return run_dir, f, writer
+
+
+def set_spectator(world, vehicle):
+    transform = vehicle.get_transform()
+    loc = transform.location
+    spectator = world.get_spectator()
+    spectator.set_transform(
+        carla.Transform(
+            carla.Location(x=loc.x, y=loc.y, z=loc.z + 36.0),
+            carla.Rotation(pitch=-90.0, yaw=transform.rotation.yaw, roll=0.0),
+        )
+    )
+
+
+def destroy_actor(actor):
+    if actor is None:
+        return
+    try:
+        actor.destroy()
+    except Exception:
+        pass
+
+
+def _topdown_ground_z(world, world_x, world_y, fallback_z=0.0):
+    """Find road/sidewalk/ground height without moving the clicked XY."""
+    try:
+        hits = world.cast_ray(
+            carla.Location(x=float(world_x), y=float(world_y), z=float(fallback_z) + 60.0),
+            carla.Location(x=float(world_x), y=float(world_y), z=float(fallback_z) - 20.0),
+        )
+        allowed = {
+            carla.CityObjectLabel.Roads,
+            carla.CityObjectLabel.RoadLines,
+            carla.CityObjectLabel.Sidewalks,
+            carla.CityObjectLabel.Ground,
+            carla.CityObjectLabel.Terrain,
+        }
+        ground_hits = [float(hit.location.z) for hit in hits if hit.label in allowed]
+        if ground_hits:
+            return max(ground_hits)
+    except Exception:
+        pass
+    return float(fallback_z)
+
+
+def spawn_stationary_pedestrian(world, bp_lib, world_x, world_y, fallback_z, pedestrian_index):
+    """Spawn one physics-enabled walker without an AI controller."""
+    blueprints = list(bp_lib.filter("walker.pedestrian.*"))
+    if not blueprints:
+        raise RuntimeError("no walker.pedestrian blueprint is available")
+    bp = blueprints[int(pedestrian_index) % len(blueprints)]
+    if bp.has_attribute("is_invincible"):
+        bp.set_attribute("is_invincible", "false")
+    if bp.has_attribute("role_name"):
+        bp.set_attribute("role_name", "topdown_stationary_pedestrian")
+
+    ground_z = _topdown_ground_z(world, world_x, world_y, fallback_z)
+    actor = None
+    for z_offset in (0.25, 0.55, 0.90):
+        transform = carla.Transform(
+            carla.Location(x=float(world_x), y=float(world_y), z=float(ground_z) + z_offset),
+            carla.Rotation(yaw=float((int(pedestrian_index) * 47) % 360)),
+        )
+        actor = world.try_spawn_actor(bp, transform)
+        if actor is not None:
+            break
+    if actor is None:
+        raise RuntimeError("spawn position is blocked")
+
+    # No controller.ai.walker actor is created.  Explicit zero targets also
+    # keep the walker stationary if its physics component was initialized with
+    # residual movement.
+    try:
+        actor.set_simulate_physics(True)
+    except Exception:
+        pass
+    try:
+        actor.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+        actor.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+    except Exception:
+        pass
+    return actor, float(ground_z)
+
+
+def _stationary_vehicle_blueprints(bp_lib):
+    """Return deterministic four-wheel blueprints suitable for click spawning."""
+    blueprints = []
+    for pattern in getattr(pdc, "PARKED_VEHICLE_FILTERS", ()):
+        found = list(bp_lib.filter(pattern))
+        if found:
+            blueprints.append(found[0])
+    if not blueprints:
+        blueprints = list(bp_lib.filter("vehicle.*"))
+
+    four_wheel = []
+    for bp in blueprints:
+        try:
+            if bp.has_attribute("number_of_wheels"):
+                attribute = bp.get_attribute("number_of_wheels")
+                wheel_count = (
+                    int(attribute.as_int())
+                    if hasattr(attribute, "as_int")
+                    else int(str(attribute))
+                )
+                if wheel_count != 4:
+                    continue
+        except Exception:
+            pass
+        four_wheel.append(bp)
+    return four_wheel
+
+
+def _stationary_vehicle_yaw(world_x, world_y, ego_yaw_deg):
+    """Align clicks near a marked slot with that slot, otherwise with the ego."""
+    try:
+        slots = pdc.build_parking_slot_specs(pdc.LIDAR_CONFIG)
+        nearest = min(
+            slots,
+            key=lambda slot: (
+                (float(slot["x"]) - float(world_x)) ** 2
+                + (float(slot["y"]) - float(world_y)) ** 2
+            ),
+        )
+        distance = math.hypot(
+            float(nearest["x"]) - float(world_x),
+            float(nearest["y"]) - float(world_y),
+        )
+        if distance <= 2.5:
+            return float(nearest["yaw"])
+    except Exception:
+        pass
+    return float(ego_yaw_deg)
+
+
+def spawn_stationary_vehicle(
+    world,
+    bp_lib,
+    world_x,
+    world_y,
+    fallback_z,
+    yaw_deg,
+    vehicle_index,
+):
+    """Spawn one non-physical, non-autopilot vehicle at the clicked point."""
+    blueprints = _stationary_vehicle_blueprints(bp_lib)
+    if not blueprints:
+        raise RuntimeError("no four-wheel vehicle blueprint is available")
+    bp = blueprints[int(vehicle_index) % len(blueprints)]
+    if bp.has_attribute("role_name"):
+        bp.set_attribute("role_name", "topdown_stationary_vehicle")
+    if bp.has_attribute("color"):
+        colors = bp.get_attribute("color").recommended_values
+        if colors:
+            bp.set_attribute("color", colors[int(vehicle_index) % len(colors)])
+
+    ground_z = _topdown_ground_z(world, world_x, world_y, fallback_z)
+    transform = carla.Transform(
+        carla.Location(
+            x=float(world_x),
+            y=float(world_y),
+            z=float(ground_z) + 0.30,
+        ),
+        carla.Rotation(yaw=float(yaw_deg)),
+    )
+    actor = world.try_spawn_actor(bp, transform)
+    if actor is None:
+        raise RuntimeError("spawn position is blocked")
+
+    try:
+        actor.set_autopilot(False)
+    except Exception:
+        pass
+    try:
+        actor.apply_control(
+            carla.VehicleControl(
+                throttle=0.0,
+                steer=0.0,
+                brake=1.0,
+                hand_brake=True,
+            )
+        )
+    except Exception:
+        pass
+    try:
+        actor.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+        actor.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+    except Exception:
+        pass
+    try:
+        actor.set_simulate_physics(False)
+    except Exception:
+        pass
+    return actor, float(ground_z)
+
+
+def spawn_stationary_prop(
+    world,
+    bp_lib,
+    world_x,
+    world_y,
+    fallback_z,
+    prop_kind,
+    prop_index,
+):
+    """Spawn a fixed box, traffic cone, or plant pot at the clicked point."""
+    blueprint_ids = CLICK_PROP_BLUEPRINTS.get(str(prop_kind), ())
+    blueprints = []
+    for blueprint_id in blueprint_ids:
+        found = list(bp_lib.filter(blueprint_id))
+        if found:
+            blueprints.append(found[0])
+    if not blueprints:
+        raise RuntimeError("no {} prop blueprint is available".format(prop_kind))
+
+    bp = blueprints[int(prop_index) % len(blueprints)]
+    if bp.has_attribute("role_name"):
+        bp.set_attribute("role_name", "topdown_stationary_{}".format(prop_kind))
+    ground_z = _topdown_ground_z(world, world_x, world_y, fallback_z)
+    transform = carla.Transform(
+        carla.Location(
+            x=float(world_x),
+            y=float(world_y),
+            z=float(ground_z) + 0.05,
+        ),
+        carla.Rotation(yaw=float((int(prop_index) * 37) % 360)),
+    )
+    actor = world.try_spawn_actor(bp, transform)
+    if actor is None:
+        raise RuntimeError("spawn position is blocked")
+
+    try:
+        actor.set_simulate_physics(False)
+    except Exception:
+        pass
+    try:
+        actor.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+        actor.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+    except Exception:
+        pass
+    return actor, float(ground_z)
+
+
+def _topdown_spawn_action(flags):
+    """Map right-click modifier flags to one deterministic spawn action."""
+    flags = int(flags)
+    shift = bool(flags & int(cv2.EVENT_FLAG_SHIFTKEY))
+    ctrl = bool(flags & int(cv2.EVENT_FLAG_CTRLKEY))
+    alt = bool(flags & int(cv2.EVENT_FLAG_ALTKEY))
+    if alt and ctrl:
+        return "plant"
+    if alt and shift:
+        return "cone"
+    if alt:
+        return "box"
+    if ctrl:
+        return "remove"
+    if shift:
+        return "vehicle"
+    return "person"
+
+
+def _remove_nearest_clicked_actor(state, world_x, world_y):
+    candidates = []
+    for kind, actors, max_distance in (
+        ("person", state.get("actors", []), 1.35),
+        ("vehicle", state.get("vehicle_actors", []), 3.0),
+        ("prop", state.get("prop_actors", []), 1.75),
+    ):
+        for actor in list(actors):
+            try:
+                if not actor.is_alive:
+                    continue
+                location = actor.get_location()
+                distance = math.hypot(
+                    float(location.x) - float(world_x),
+                    float(location.y) - float(world_y),
+                )
+                if distance <= float(max_distance):
+                    display_kind = kind
+                    if kind == "prop":
+                        display_kind = state.get("prop_kinds", {}).get(
+                            int(actor.id),
+                            "prop",
+                        )
+                    candidates.append((distance, kind, display_kind, actor))
+            except Exception:
+                continue
+    if not candidates:
+        raise RuntimeError("no click-spawned object nearby")
+
+    _, collection_kind, kind, actor = min(candidates, key=lambda item: item[0])
+    actor_id = int(actor.id)
+    destroy_actor(actor)
+    if collection_kind == "person":
+        state["actors"][:] = [
+            item for item in state.get("actors", []) if int(item.id) != actor_id
+        ]
+    elif collection_kind == "vehicle":
+        state["vehicle_actors"][:] = [
+            item
+            for item in state.get("vehicle_actors", [])
+            if int(item.id) != actor_id
+        ]
+        known_vehicles = state.get("known_vehicle_actors")
+        if known_vehicles is not None:
+            known_vehicles[:] = [
+                item for item in known_vehicles if int(item.id) != actor_id
+            ]
+    else:
+        state["prop_actors"][:] = [
+            item
+            for item in state.get("prop_actors", [])
+            if int(item.id) != actor_id
+        ]
+        state.get("prop_kinds", {}).pop(actor_id, None)
+    return kind, actor_id
+
+
+def topdown_spawn_mouse_callback(event, x, y, flags, state):
+    if event != cv2.EVENT_RBUTTONDOWN or not state.get("active", False):
+        return
+    camera_transform = state.get("camera_transform")
+    if camera_transform is None:
+        state["message"] = "click action failed: top-down camera is not ready"
+        return
+    width = int(state.get("width", pdc.TOPDOWN_SIZE))
+    height = int(state.get("height", pdc.TOPDOWN_SIZE))
+    try:
+        world_xyz = pdc.topdown_pixel_to_world_xyz(
+            int(x),
+            int(y),
+            camera_transform,
+            width,
+            height,
+            pdc.TOPDOWN_FOV,
+            pdc.TOPDOWN_CLICK_GROUND_Z,
+        )
+        if world_xyz is None:
+            raise RuntimeError("clicked ray does not intersect the ground")
+        world_x = float(world_xyz[0])
+        world_y = float(world_xyz[1])
+        fallback_z = float(world_xyz[2])
+        action = _topdown_spawn_action(flags)
+
+        if action == "remove":
+            kind, actor_id = _remove_nearest_clicked_actor(
+                state,
+                world_x,
+                world_y,
+            )
+            state["last_world_xyz"] = (world_x, world_y, fallback_z)
+            state["message"] = "removed {} id={} near ({:.1f},{:.1f})".format(
+                kind,
+                actor_id,
+                world_x,
+                world_y,
+            )
+            print("[topdown-remove] {}".format(state["message"]), flush=True)
+        elif action == "vehicle":
+            ego_yaw = float(
+                state["ego_vehicle"].get_transform().rotation.yaw
+            )
+            yaw_deg = _stationary_vehicle_yaw(world_x, world_y, ego_yaw)
+            actor, ground_z = spawn_stationary_vehicle(
+                state["world"],
+                state["bp_lib"],
+                world_x,
+                world_y,
+                fallback_z,
+                yaw_deg,
+                len(state["vehicle_actors"]),
+            )
+            state["vehicle_actors"].append(actor)
+            known_vehicles = state.get("known_vehicle_actors")
+            if known_vehicles is not None:
+                known_vehicles.append(actor)
+            state["last_world_xyz"] = (world_x, world_y, float(ground_z))
+            state["message"] = (
+                "spawned stationary vehicle id={} at ({:.1f},{:.1f}) yaw={:.0f}"
+            ).format(
+                int(actor.id),
+                world_x,
+                world_y,
+                yaw_deg,
+            )
+            print("[vehicle] {}".format(state["message"]), flush=True)
+        elif action == "person":
+            actor, ground_z = spawn_stationary_pedestrian(
+                state["world"],
+                state["bp_lib"],
+                world_x,
+                world_y,
+                fallback_z,
+                len(state["actors"]),
+            )
+            state["actors"].append(actor)
+            state["last_world_xyz"] = (world_x, world_y, float(ground_z))
+            state["message"] = "spawned stationary person id={} at ({:.1f},{:.1f})".format(
+                int(actor.id),
+                world_x,
+                world_y,
+            )
+            print("[pedestrian] {}".format(state["message"]), flush=True)
+        else:
+            actor, ground_z = spawn_stationary_prop(
+                state["world"],
+                state["bp_lib"],
+                world_x,
+                world_y,
+                fallback_z,
+                action,
+                len(state["prop_actors"]),
+            )
+            state["prop_actors"].append(actor)
+            state["prop_kinds"][int(actor.id)] = action
+            state["last_world_xyz"] = (world_x, world_y, float(ground_z))
+            state["message"] = "spawned {} id={} at ({:.1f},{:.1f})".format(
+                action,
+                int(actor.id),
+                world_x,
+                world_y,
+            )
+            print("[prop] {}".format(state["message"]), flush=True)
+    except Exception as exc:
+        state["message"] = "click action failed: {}".format(exc)
+        print("[topdown-click-error] {}".format(exc), flush=True)
+
+
+# Keep the old name import-compatible for any external launcher.
+topdown_pedestrian_mouse_callback = topdown_spawn_mouse_callback
+
+
+def consume_console_snapshot_key():
+    if msvcrt is None:
+        return False
+    fired = False
+    try:
+        while msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key in ("p", "P"):
+                fired = True
+    except Exception:
+        return False
+    return fired
+
+
+def show_topdown_window(buffer, vehicle, control, weather_name, pedestrian_state):
+    if buffer is None:
+        cv2.waitKey(1)
+        return
+    view = legacy_camera_frame_to_display_bgr(buffer)
+    h, w = view.shape[:2]
+    camera_transform = pdc.topdown_camera_transform_from_vehicle(vehicle)
+    pedestrian_state["camera_transform"] = camera_transform
+    pedestrian_state["width"] = int(w)
+    pedestrian_state["height"] = int(h)
+    live_pedestrians = []
+    for actor in pedestrian_state.get("actors", []):
+        try:
+            if actor.is_alive:
+                live_pedestrians.append(actor)
+        except Exception:
+            pass
+    pedestrian_state["actors"][:] = live_pedestrians
+    live_vehicles = []
+    for actor in pedestrian_state.get("vehicle_actors", []):
+        try:
+            if actor.is_alive:
+                live_vehicles.append(actor)
+        except Exception:
+            pass
+    pedestrian_state["vehicle_actors"][:] = live_vehicles
+    live_props = []
+    for actor in pedestrian_state.get("prop_actors", []):
+        try:
+            if actor.is_alive:
+                live_props.append(actor)
+        except Exception:
+            pass
+    pedestrian_state["prop_actors"][:] = live_props
+    live_prop_ids = {int(actor.id) for actor in live_props}
+    pedestrian_state["prop_kinds"] = {
+        int(actor_id): kind
+        for actor_id, kind in pedestrian_state.get("prop_kinds", {}).items()
+        if int(actor_id) in live_prop_ids
+    }
+
+    if live_pedestrians:
+        locations = [actor.get_location() for actor in live_pedestrians]
+        points = [[loc.x, loc.y, loc.z + 1.0] for loc in locations]
+        u, v, valid, _ = pdc.project_world_points_to_camera_pixels(
+            points,
+            camera_transform,
+            w,
+            h,
+            pdc.TOPDOWN_FOV,
+        )
+        for actor, px, py, visible in zip(live_pedestrians, u, v, valid):
+            if not bool(visible):
+                continue
+            point = (int(round(float(px))), int(round(float(py))))
+            cv2.circle(view, point, 9, (255, 0, 255), 2, cv2.LINE_AA)
+            cv2.putText(
+                view,
+                "P{}".format(int(actor.id)),
+                (point[0] + 11, point[1] - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 0, 255),
+                1,
+                cv2.LINE_AA,
+            )
+    for actor in live_vehicles:
+        try:
+            polygon = pdc.actor_footprint_world_points(actor)[:, :2]
+            pdc.draw_topdown_world_polygon(
+                view,
+                polygon,
+                camera_transform,
+                (0, 165, 255),
+                label="V{}".format(int(actor.id)),
+                z=float(actor.get_location().z) + 0.25,
+                thickness=2,
+                fill_alpha=0.08,
+            )
+        except Exception:
+            pass
+    for actor in live_props:
+        try:
+            prop_kind = pedestrian_state.get("prop_kinds", {}).get(
+                int(actor.id),
+                "prop",
+            )
+            polygon = pdc.actor_footprint_world_points(actor)[:, :2]
+            pdc.draw_topdown_world_polygon(
+                view,
+                polygon,
+                camera_transform,
+                (80, 220, 255),
+                label="{}{}".format(prop_kind[:1].upper(), int(actor.id)),
+                z=float(actor.get_location().z) + 0.10,
+                thickness=2,
+                fill_alpha=0.12,
+            )
+        except Exception:
+            pass
+    transform = vehicle.get_transform()
+    lines = [
+        "TOPDOWN | R infer | C weather: {}".format(weather_name),
+        "pos=({:.2f},{:.2f}) yaw={:.1f} steer={:+.2f} th={:.2f} br={:.2f}".format(
+            transform.location.x,
+            transform.location.y,
+            transform.rotation.yaw,
+            control.steer,
+            control.throttle,
+            control.brake,
+        ),
+        "RCLICK person | SHIFT+RCLICK vehicle | CTRL+RCLICK remove",
+        "ALT+RCLICK box | SHIFT+ALT cone | CTRL+ALT plant",
+        "click-spawned: people={} vehicles={} props={}".format(
+            len(live_pedestrians),
+            len(live_vehicles),
+            len(live_props),
+        ),
+        str(pedestrian_state.get("message", "BEV slot click starts auto park | manual keys override")),
+    ]
+    for idx, line in enumerate(lines):
+        y = 26 + idx * 24
+        cv2.putText(view, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(view, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (230, 255, 230), 1, cv2.LINE_AA)
+    cv2.drawMarker(view, (w // 2, h // 2), (0, 255, 255), cv2.MARKER_CROSS, 24, 2)
+    cv2.imshow(pdc.TOPDOWN_WINDOW_NAME, view)
+    cv2.waitKey(1)
+
+
+def main():
+    args = parse_args()
+    model_presets = model_presets_from_args(args)
+    current_model_slot = model_slot_for_checkpoint(args.checkpoint, model_presets)
+    current_model_label = format_model_label(current_model_slot, model_presets)
+    worker_proc = start_worker(args)
+    conn = connect_worker(args)
+
+    client = carla.Client(args.host, args.port)
+    client.set_timeout(30.0)
+    if not args.no_load_world:
+        client.load_world(args.town)
+    world = client.get_world()
+    print("[CARLA] map={}".format(world.get_map().name), flush=True)
+    weather_presets = available_weather_presets(carla)
+    weather_index = nearest_weather_preset_index(world.get_weather(), weather_presets)
+    current_weather_name = weather_presets[weather_index][0] if weather_index >= 0 else "Custom"
+    print(
+        "[weather] current={} presets={} | C=next Shift+C=previous".format(
+            current_weather_name,
+            len(weather_presets),
+        ),
+        flush=True,
+    )
+
+    original_settings = world.get_settings()
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 1.0 / float(args.fps)
+    world.apply_settings(settings)
+
+    bp_lib = world.get_blueprint_library()
+    parked_vehicles = [] if args.no_spawn_parked else pdc.spawn_parked_vehicles(world, bp_lib)
+    environment_vehicle_objects = (
+        pdc.collect_static_car_environment_objects(
+            world,
+            cfg=pdc.LIDAR_CONFIG,
+        )
+    )
+    print(
+        "[LiDAR] Town05 environment vehicles cached={}".format(
+            len(environment_vehicle_objects)
+        ),
+        flush=True,
+    )
+    vehicle_bp = bp_lib.filter(pdc.VEHICLE_FILTER)[0]
+    spawn_point = carla.Transform(
+        carla.Location(x=pdc.SPAWN_X, y=pdc.SPAWN_Y, z=pdc.SPAWN_Z),
+        carla.Rotation(yaw=pdc.SPAWN_YAW),
+    )
+    vehicle = world.spawn_actor(vehicle_bp, spawn_point)
+    set_spectator(world, vehicle)
+    vehicle_specs = vehicle_specs_from_actor(vehicle, pdc.LIDAR_CONFIG)
+    print(
+        "[hybrid-a*] vehicle source={} half_length={:.2f} half_width={:.2f} wheel_base={:.3f} bicycle_max_steer_deg={:.1f} front_wheel_max_steer_deg={:.1f} min_turn_radius={:.2f} rear_axle_x={:.3f}".format(
+            str(vehicle_specs.get("spec_source", "-")),
+            float(vehicle_specs.get("half_length", 0.0)),
+            float(vehicle_specs.get("half_width", 0.0)),
+            float(vehicle_specs.get("wheel_base", 0.0)),
+            math.degrees(float(vehicle_specs.get("max_steer_rad", 0.0))),
+            float(vehicle_specs.get("front_wheel_max_steer_deg", 0.0)),
+            float(vehicle_specs.get("min_turning_radius", 0.0)),
+            float(vehicle_specs.get("rear_axle_x", 0.0)),
+        ),
+        flush=True,
+    )
+
+    avm_buffers = {name: [None, None, None] for name in CAMERAS}
+    avm_cameras = {}
+    for name, (loc, rot) in pdc.AVM_CONFIGS.items():
+        cam = pdc.spawn_rgb_camera(
+            world,
+            bp_lib,
+            vehicle,
+            carla.Transform(loc, rot),
+            int(pdc.AVM_WIDTH),
+            int(pdc.AVM_HEIGHT),
+            str(pdc.AVM_FOV),
+        )
+        cam.listen(pdc.make_camera_callback(avm_buffers[name]))
+        avm_cameras[name] = cam
+
+    lidar_sensor = None
+    lidar_transform = None
+    lidar_buffer = {"sample": None}
+    lidar_callback = make_static_semantic_lidar_callback(lidar_buffer)
+    lidar_enabled = False
+    if not args.no_lidar_static:
+        lidar_sensor, lidar_transform = spawn_static_semantic_lidar(
+            world,
+            bp_lib,
+            vehicle,
+            pdc.LIDAR_CONFIG,
+        )
+        lidar_enabled = set_semantic_lidar_enabled(
+            lidar_sensor,
+            True,
+            lidar_callback,
+            lidar_buffer,
+        )
+        print(
+            "[LiDAR] semantic all-object sensor ON id={} channels={} pps={} range={}m transform={}".format(
+                int(lidar_sensor.id),
+                int(pdc.LIDAR_CONFIG.get("lidar_channels", 128)),
+                int(
+                    pdc.LIDAR_CONFIG.get(
+                        "lidar_points_per_second",
+                        1280000,
+                    )
+                ),
+                float(pdc.LIDAR_CONFIG.get("lidar_range", 36.0)),
+                pdc.transform_to_dict(lidar_transform),
+            ),
+            flush=True,
+        )
+
+    topdown_camera = None
+    topdown_buffer = [None, None, None]
+    stationary_pedestrians = []
+    stationary_vehicles = []
+    stationary_props = []
+    topdown_pedestrian_state = {
+        "active": False,
+        "world": world,
+        "bp_lib": bp_lib,
+        "ego_vehicle": vehicle,
+        "actors": stationary_pedestrians,
+        "vehicle_actors": stationary_vehicles,
+        "prop_actors": stationary_props,
+        "prop_kinds": {},
+        "known_vehicle_actors": parked_vehicles,
+        "camera_transform": None,
+        "width": int(pdc.TOPDOWN_SIZE),
+        "height": int(pdc.TOPDOWN_SIZE),
+        "message": "ALT box | SHIFT+ALT cone | CTRL+ALT plant",
+    }
+    if not args.no_topdown_window:
+        topdown_bp = bp_lib.find("sensor.camera.rgb")
+        topdown_bp.set_attribute("image_size_x", str(pdc.TOPDOWN_SIZE))
+        topdown_bp.set_attribute("image_size_y", str(pdc.TOPDOWN_SIZE))
+        topdown_bp.set_attribute("fov", str(pdc.TOPDOWN_FOV))
+        topdown_camera = world.spawn_actor(
+            topdown_bp,
+            pdc.topdown_camera_transform_from_vehicle(vehicle),
+        )
+        topdown_camera.listen(pdc.make_camera_callback(topdown_buffer))
+        cv2.namedWindow(pdc.TOPDOWN_WINDOW_NAME, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(pdc.TOPDOWN_WINDOW_NAME, pdc.TOPDOWN_SIZE, pdc.TOPDOWN_SIZE)
+        topdown_pedestrian_state["active"] = True
+        cv2.setMouseCallback(
+            pdc.TOPDOWN_WINDOW_NAME,
+            topdown_spawn_mouse_callback,
+            topdown_pedestrian_state,
+        )
+
+    os.environ.setdefault("SDL_VIDEO_WINDOW_POS", "40,40")
+    pygame.init()
+    cam_w = int(pdc.AVM_WIDTH)
+    cam_h = int(pdc.AVM_HEIGHT)
+    bev_size = 520
+    hud_h = 86
+    view_w = cam_w * 2 + bev_size
+    view_h = max(cam_h * 2, bev_size)
+    bev_rect = (cam_w * 2, 0, bev_size, bev_size)
+    screen = pygame.display.set_mode((view_w, view_h + hud_h))
+    pygame.display.set_caption("CAA Grid CVT | R infer -> click GREEN slot -> Hybrid A* auto park")
+    font = pygame.font.SysFont("monospace", 15)
+    big_font = pygame.font.SysFont("monospace", 18)
+    clock = pygame.time.Clock()
+    run_dir, log_file, log_writer = make_run_logger(args)
+    control_log_path = os.path.join(run_dir, "autopark_control_log.csv")
+    control_log_file = open(control_log_path, "w", newline="")
+    control_fields = [
+        "wall_time", "frame", "ego_x", "ego_y", "ego_yaw_deg", "speed_kmh",
+        "phase", "path_error_m", "heading_error_deg", "final_yaw_error_deg",
+        "nearest_index", "target_index", "lookahead_m", "trajectory_speed_kmh",
+        "planned_speed_kmh", "desired_bicycle_steer_deg", "limited_bicycle_steer_deg",
+        "steer_rate_limited", "reacquired", "carla_steer", "throttle", "brake", "reverse",
+    ]
+    control_log_writer = csv.DictWriter(control_log_file, fieldnames=control_fields)
+    control_log_writer.writeheader()
+    control_log_file.flush()
+    control_log_count = 0
+    print("[control-log] {}".format(control_log_path), flush=True)
+    snapshot_dir = os.path.join(run_dir, "snapshots")
+    os.makedirs(snapshot_dir)
+
+    control = carla.VehicleControl()
+    path_follower = HybridPathFollower(
+        vehicle_specs,
+        FollowerConfig(
+            forward_speed_kmh=float(args.auto_forward_speed_kmh),
+            reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
+            terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
+        ),
+    )
+    latest_prediction = None
+    latest_hybrid_plan = None
+    latest_oracle = None
+    latest_latency = 0.0
+    status = "warming sensors | weather={}".format(current_weather_name)
+    infer_counter = 0
+    pending_snapshot = False
+    pending_autopark = False
+    selecting_autopark_slot = False
+    selected_autopark_slot = None
+    snapshot_counter = 0
+    last_snapshot_path = ""
+    last_snapshot_key_ms = -100000
+    show_oracle = False
+    ignore_quit_until_ms = pygame.time.get_ticks() + 1200
+
+    print(
+        "[controls] R CVT inference, click green slot | L LiDAR ON/OFF | 1-5 model | C/Shift+C weather | P snapshot | W/S/A/D/Space override | ESC quit",
+        flush=True,
+    )
+
+    try:
+        while True:
+            clock.tick(args.fps)
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    if pygame.time.get_ticks() < ignore_quit_until_ms:
+                        continue
+                    return 0
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        return 0
+                    if event.key == pygame.K_c:
+                        try:
+                            reverse_weather = bool(event.mod & pygame.KMOD_SHIFT)
+                            weather_index, current_weather_name = step_weather(
+                                world,
+                                weather_presets,
+                                weather_index,
+                                reverse=reverse_weather,
+                            )
+                            status = "weather={} ({})".format(
+                                current_weather_name,
+                                "previous" if reverse_weather else "next",
+                            )
+                            print("[weather] {}".format(status), flush=True)
+                        except Exception as exc:
+                            status = "weather change failed: {}".format(exc)
+                            print("[weather-error] {}".format(exc), flush=True)
+                    if event.key == pygame.K_l:
+                        if lidar_sensor is None:
+                            status = "LiDAR unavailable: inference started with --no-lidar-static"
+                            print("[LiDAR] {}".format(status), flush=True)
+                        else:
+                            try:
+                                if lidar_enabled:
+                                    lidar_enabled = set_semantic_lidar_enabled(
+                                        lidar_sensor,
+                                        False,
+                                        lidar_callback,
+                                        lidar_buffer,
+                                    )
+                                else:
+                                    lidar_enabled = set_semantic_lidar_enabled(
+                                        lidar_sensor,
+                                        True,
+                                        lidar_callback,
+                                        lidar_buffer,
+                                    )
+                                latest_prediction = None
+                                latest_hybrid_plan = None
+                                selected_autopark_slot = None
+                                selecting_autopark_slot = False
+                                pending_autopark = False
+                                pending_snapshot = False
+                                path_follower.clear(
+                                    "LiDAR state changed; press R to infer again"
+                                )
+                                status = "LiDAR {}: press R for a synchronized all-object BEV".format(
+                                    "ON" if lidar_enabled else "OFF"
+                                )
+                                print("[LiDAR] {}".format(status), flush=True)
+                            except Exception as exc:
+                                status = "LiDAR toggle failed: {}".format(exc)
+                                print("[LiDAR-error] {}".format(exc), flush=True)
+                    if event.key == pygame.K_p:
+                        if selecting_autopark_slot:
+                            selecting_autopark_slot = False
+                            selected_autopark_slot = None
+                        now_ms = pygame.time.get_ticks()
+                        if now_ms - last_snapshot_key_ms >= 600:
+                            last_snapshot_key_ms = now_ms
+                            pending_snapshot = True
+                            status = "snapshot requested"
+                            print("[snapshot] requested", flush=True)
+                    if event.key == pygame.K_r:
+                        if (
+                            pending_autopark
+                            or selecting_autopark_slot
+                            or path_follower.active
+                            or path_follower.completed
+                            or path_follower.aborted
+                        ):
+                            path_follower.clear("auto parking cancelled by R")
+                            pending_autopark = False
+                            selecting_autopark_slot = False
+                            selected_autopark_slot = None
+                            status = path_follower.message
+                            print("[auto-park] {}".format(status), flush=True)
+                        else:
+                            pending_autopark = True
+                            pending_snapshot = True
+                            selecting_autopark_slot = False
+                            selected_autopark_slot = None
+                            status = "R requested: braking and CVT inference for slot selection"
+                            print("[auto-park] requested", flush=True)
+                    if event.key in (
+                        pygame.K_1,
+                        pygame.K_2,
+                        pygame.K_3,
+                        pygame.K_4,
+                        pygame.K_5,
+                    ):
+                        slot = {
+                            pygame.K_1: "1",
+                            pygame.K_2: "2",
+                            pygame.K_3: "3",
+                            pygame.K_4: "4",
+                            pygame.K_5: "5",
+                        }[event.key]
+                        try:
+                            status = "loading model {}".format(format_model_label(slot, model_presets))
+                            print("[model] {}".format(status), flush=True)
+                            reply = load_worker_model(conn, args, model_presets, slot)
+                            current_model_slot = slot
+                            current_model_label = format_model_label(current_model_slot, model_presets)
+                            latest_prediction = None
+                            latest_hybrid_plan = None
+                            latest_oracle = None
+                            path_follower.clear("model changed")
+                            pending_autopark = False
+                            selecting_autopark_slot = False
+                            selected_autopark_slot = None
+                            pending_snapshot = True
+                            status = "model {} loaded epoch={} val_loss={}".format(
+                                current_model_label,
+                                reply.get("epoch"),
+                                reply.get("val_loss"),
+                            )
+                            print("[model] {}".format(status), flush=True)
+                        except Exception as exc:
+                            status = "model load failed: {}".format(exc)
+                            print("[model-error] {}".format(exc), flush=True)
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and selecting_autopark_slot:
+                    clicked_slot = select_clicked_free_slot(latest_prediction, event.pos, bev_rect)
+                    if clicked_slot is None:
+                        status = "selection rejected: click inside a GREEN free-slot polygon"
+                        print("[auto-park] {}".format(status), flush=True)
+                    elif args.no_hybrid_path:
+                        selecting_autopark_slot = False
+                        path_follower.cancel("AUTO ABORT: --no-hybrid-path disables selected-slot planning")
+                        status = path_follower.message
+                    else:
+                        selected_autopark_slot = clicked_slot
+                        center = clicked_slot.get("center_xy") or [0.0, 0.0]
+                        status = "selected slot ({:.2f},{:.2f}); planning precise path".format(
+                            float(center[0]), float(center[1])
+                        )
+                        print("[auto-park] {}".format(status), flush=True)
+                        try:
+                            latest_hybrid_plan = plan_live_cvt_prediction(
+                                latest_prediction,
+                                vehicle_specs=vehicle_specs,
+                                bev_cfg=BEV_CFG,
+                                max_time_s=max(0.01, float(args.hybrid_path_time_ms) / 1000.0),
+                                start_direction=-1 if bool(control.reverse) else 1,
+                                target_slot=clicked_slot,
+                                forward_speed_kmh=float(args.auto_forward_speed_kmh),
+                                reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
+                                terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
+                                initial_speed_kmh=vehicle_speed_kmh(vehicle),
+                            )
+                            selecting_autopark_slot = False
+                            if latest_hybrid_plan.get("trackable"):
+                                path_follower.start(latest_hybrid_plan, vehicle.get_transform())
+                                status = "AUTO STARTED for selected slot: {}".format(path_follower.message)
+                                print(
+                                    "[auto-park] selected path accepted length={:.2f}m terminal_reverse={:.2f}m".format(
+                                        float(latest_hybrid_plan.get("path_length_m", 0.0)),
+                                        float(latest_hybrid_plan.get("final_reverse_length_m", 0.0)),
+                                    ),
+                                    flush=True,
+                                )
+                            else:
+                                path_follower.cancel(
+                                    "AUTO ABORT selected slot: {}".format(
+                                        latest_hybrid_plan.get("message", "no trackable path")
+                                    )
+                                )
+                                status = path_follower.message
+                                print("[auto-park] {}".format(status), flush=True)
+                        except Exception as exc:
+                            selecting_autopark_slot = False
+                            path_follower.cancel("AUTO ABORT selected-slot planner error: {}".format(exc))
+                            status = path_follower.message
+                            print("[auto-park] {}".format(status), flush=True)
+
+            keys = pygame.key.get_pressed()
+            now_ms = pygame.time.get_ticks()
+            if (
+                (keys[pygame.K_p] or consume_console_snapshot_key())
+                and now_ms - last_snapshot_key_ms >= 600
+            ):
+                last_snapshot_key_ms = now_ms
+                pending_snapshot = True
+                status = "snapshot requested"
+                print("[snapshot] requested", flush=True)
+            manual_override = bool(
+                keys[pygame.K_w]
+                or keys[pygame.K_s]
+                or keys[pygame.K_a]
+                or keys[pygame.K_d]
+                or keys[pygame.K_SPACE]
+            )
+            if manual_override and pending_autopark:
+                pending_autopark = False
+                status = "manual override: pending auto parking cancelled"
+                print("[auto-park] pending request cancelled by manual override", flush=True)
+            if manual_override and selecting_autopark_slot:
+                selecting_autopark_slot = False
+                selected_autopark_slot = None
+                status = "manual override: slot selection cancelled"
+                print("[auto-park] slot selection cancelled by manual override", flush=True)
+            if manual_override and (path_follower.active or path_follower.completed or path_follower.aborted):
+                path_follower.clear("manual override")
+                status = "manual override: auto parking released"
+                print("[auto-park] manual override", flush=True)
+
+            if pending_autopark or selecting_autopark_slot:
+                control = carla.VehicleControl(throttle=0.0, brake=1.0, steer=0.0, hand_brake=False)
+            elif path_follower.active or path_follower.completed or path_follower.aborted:
+                velocity = vehicle.get_velocity()
+                follower_speed = 3.6 * math.sqrt(velocity.x ** 2 + velocity.y ** 2 + velocity.z ** 2)
+                follower_transform = vehicle.get_transform()
+                command = path_follower.update(follower_transform, follower_speed, dt=1.0 / float(args.fps))
+                control = carla.VehicleControl(
+                    throttle=float(command["throttle"]),
+                    brake=float(command["brake"]),
+                    steer=float(command["steer"]),
+                    reverse=bool(command["reverse"]),
+                    hand_brake=bool(command.get("hand_brake", False)),
+                    manual_gear_shift=False,
+                )
+                status = str(command.get("status", path_follower.message))
+                control_log_writer.writerow(
+                    {
+                        "wall_time": "{:.6f}".format(time.time()),
+                        "frame": int(world.get_snapshot().frame),
+                        "ego_x": "{:.6f}".format(float(follower_transform.location.x)),
+                        "ego_y": "{:.6f}".format(float(follower_transform.location.y)),
+                        "ego_yaw_deg": "{:.6f}".format(float(follower_transform.rotation.yaw)),
+                        "speed_kmh": "{:.6f}".format(float(follower_speed)),
+                        "phase": command.get("phase", "STOP"),
+                        "path_error_m": command.get("path_error_m", ""),
+                        "heading_error_deg": command.get("heading_error_deg", ""),
+                        "final_yaw_error_deg": command.get("final_yaw_error_deg", ""),
+                        "nearest_index": command.get("nearest_index", ""),
+                        "target_index": command.get("target_index", ""),
+                        "lookahead_m": command.get("lookahead_m", ""),
+                        "trajectory_speed_kmh": command.get("trajectory_speed_kmh", ""),
+                        "planned_speed_kmh": command.get("planned_speed_kmh", ""),
+                        "desired_bicycle_steer_deg": command.get("desired_bicycle_steer_deg", ""),
+                        "limited_bicycle_steer_deg": command.get("limited_bicycle_steer_deg", ""),
+                        "steer_rate_limited": command.get("steer_rate_limited", ""),
+                        "reacquired": command.get("reacquired", ""),
+                        "carla_steer": "{:.6f}".format(float(command["steer"])),
+                        "throttle": "{:.6f}".format(float(command["throttle"])),
+                        "brake": "{:.6f}".format(float(command["brake"])),
+                        "reverse": bool(command["reverse"]),
+                    }
+                )
+                control_log_count += 1
+                if control_log_count % max(1, int(args.fps)) == 0:
+                    control_log_file.flush()
+            else:
+                control = manual_control(vehicle, control, keys)
+                control = apply_speed_guard(vehicle, control)
+            vehicle.apply_control(control)
+            if topdown_camera is not None:
+                pdc.update_topdown_camera(topdown_camera, vehicle)
+
+            tick_frame = world.tick()
+            wait_for_camera_frame(tick_frame, avm_buffers, timeout_s=1.5)
+            sensors_ready = all(avm_buffers[name][0] is not None for name in CAMERAS)
+            if sensors_ready:
+                infer_counter += 1
+                should_infer = bool(pending_snapshot) or (
+                    bool(args.continuous_inference)
+                    and not selecting_autopark_slot
+                    and not path_follower.active
+                    and infer_counter % max(1, int(args.infer_every)) == 0
+                )
+                if should_infer:
+                    autopark_this_inference = bool(pending_autopark)
+                    lidar_layer = None
+                    lidar_sample_synced = False
+                    try:
+                        if lidar_sensor is not None and lidar_enabled:
+                            lidar_sample, lidar_sample_synced = (
+                                wait_for_lidar_sample(
+                                    tick_frame,
+                                    lidar_buffer,
+                                    timeout_s=float(
+                                        pdc.LIDAR_CONFIG.get(
+                                            "simulation",
+                                            {},
+                                        ).get(
+                                            "sensor_wait_timeout_s",
+                                            1.0,
+                                        )
+                                    ),
+                                )
+                            )
+                            (
+                                lidar_vehicle_ids,
+                                lidar_pedestrian_ids,
+                            ) = semantic_lidar_actor_id_sets(
+                                world,
+                                ego_vehicle=vehicle,
+                                known_vehicles=parked_vehicles,
+                                known_pedestrians=stationary_pedestrians,
+                            )
+                            lidar_layer = lidar_layer_for_sample(
+                                lidar_sample,
+                                lidar_transform,
+                                args,
+                                vehicle_object_ids=lidar_vehicle_ids,
+                                pedestrian_object_ids=lidar_pedestrian_ids,
+                                environment_vehicle_boxes_ego=(
+                                    environment_vehicle_boxes_in_ego(
+                                        environment_vehicle_objects,
+                                        vehicle.get_transform(),
+                                    )
+                                ),
+                            )
+                        conn.send(
+                            {
+                                "cmd": "predict",
+                                "frame": int(tick_frame),
+                                "images_bgr": stack_camera_frames(avm_buffers),
+                                "make_visualization": bool(pending_snapshot),
+                                "lidar_static_mask": (
+                                    lidar_layer["occupancy"].tolist()
+                                    if (
+                                        bool(pending_snapshot)
+                                        and lidar_layer is not None
+                                    )
+                                    else None
+                                ),
+                                "lidar_object_category_labels": (
+                                    lidar_layer["all_objects"][
+                                        "category_labels"
+                                    ].tolist()
+                                    if (
+                                        bool(pending_snapshot)
+                                        and lidar_layer is not None
+                                    )
+                                    else None
+                                ),
+                            }
+                        )
+                        reply = conn.recv()
+                        if not reply.get("ok"):
+                            status = "worker error: {}".format(reply.get("error"))
+                            if autopark_this_inference:
+                                selecting_autopark_slot = False
+                                path_follower.cancel("AUTO ABORT: {}".format(status))
+                            print("[worker-error]\n{}".format(reply.get("traceback", reply)), flush=True)
+                        else:
+                            latest_prediction = reply
+                            lidar_summary = {}
+                            lidar_object_summary = {}
+                            if lidar_layer is not None:
+                                lidar_summary = (
+                                    attach_static_layer_to_prediction(
+                                        latest_prediction,
+                                        lidar_layer,
+                                        pdc.LIDAR_CONFIG,
+                                        slot_min_cells=int(
+                                            args.lidar_static_slot_min_cells
+                                        ),
+                                    )
+                                )
+                                lidar_object_summary = (
+                                    attach_object_layer_to_prediction(
+                                        latest_prediction,
+                                        lidar_layer["all_objects"],
+                                        pdc.LIDAR_CONFIG,
+                                        slot_min_cells=int(
+                                            args.lidar_static_slot_min_cells
+                                        ),
+                                    )
+                                )
+                            latest_latency = float(reply.get("latency_ms", 0.0))
+                            latest_hybrid_plan = None
+                            raw = reply.get("raw_detections") or []
+                            raw_parking = sum(1 for item in raw if item.get("class") == "parking")
+                            raw_vehicle = sum(1 for item in raw if item.get("class") == "vehicle")
+                            status = "snapshot latency={:.1f}ms raw parking={} vehicle={}".format(
+                                latest_latency,
+                                raw_parking,
+                                raw_vehicle,
+                            )
+                            if lidar_layer is not None:
+                                category_points = (
+                                    lidar_object_summary.get(
+                                        "category_point_counts",
+                                        {},
+                                    )
+                                )
+                                status += (
+                                    " LiDAR objects={}/{} V={} P={} D={} synced={}"
+                                ).format(
+                                    int(
+                                        lidar_object_summary.get(
+                                            "object_point_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(
+                                        lidar_object_summary.get(
+                                            "object_cell_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(category_points.get("vehicle", 0)),
+                                    int(category_points.get("pedestrian", 0)),
+                                    int(category_points.get("dynamic", 0)),
+                                    bool(lidar_sample_synced),
+                                )
+                            elif lidar_sensor is not None and lidar_enabled:
+                                status += " LiDAR=unavailable"
+                            else:
+                                status += " LiDAR=OFF"
+                            if not args.no_hybrid_path and not autopark_this_inference:
+                                try:
+                                    latest_hybrid_plan = plan_live_cvt_prediction(
+                                        latest_prediction,
+                                        vehicle_specs=vehicle_specs,
+                                        bev_cfg=BEV_CFG,
+                                        max_time_s=max(0.01, float(args.hybrid_path_time_ms) / 1000.0),
+                                        start_direction=-1 if bool(control.reverse) else 1,
+                                        forward_speed_kmh=float(args.auto_forward_speed_kmh),
+                                        reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
+                                        terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
+                                        initial_speed_kmh=vehicle_speed_kmh(vehicle),
+                                    )
+                                    astar_mode = "track" if latest_hybrid_plan.get("trackable") else "preview"
+                                    status += " A*={} {}".format(
+                                        astar_mode,
+                                        str(latest_hybrid_plan.get("message", "-"))[:20],
+                                    )
+                                except Exception as exc:
+                                    latest_hybrid_plan = {
+                                        "ok": False,
+                                        "trackable": False,
+                                        "message": "planner error: {}".format(exc),
+                                        "path_xy": [],
+                                    }
+                                    status += " A*=error"
+                                    print("[hybrid-a*-error] {}".format(exc), flush=True)
+                            if autopark_this_inference:
+                                if args.no_hybrid_path:
+                                    selecting_autopark_slot = False
+                                    path_follower.cancel("AUTO ABORT: --no-hybrid-path disables R auto parking")
+                                    status = path_follower.message
+                                elif reply.get("free_slots"):
+                                    path_follower.clear("waiting for slot click")
+                                    selecting_autopark_slot = True
+                                    selected_autopark_slot = None
+                                    status = "CVT ready: CLICK A GREEN FREE SLOT in the BEV panel"
+                                    print(
+                                        "[auto-park] CVT found {} free slots; click one in BEV".format(
+                                            len(reply.get("free_slots") or [])
+                                        ),
+                                        flush=True,
+                                    )
+                                else:
+                                    selecting_autopark_slot = False
+                                    path_follower.cancel("AUTO ABORT: CVT found no free parking slot")
+                                    status = path_follower.message
+                                    print("[auto-park] {}".format(status), flush=True)
+                            if pending_snapshot and "snapshot_png" in reply:
+                                snapshot_counter += 1
+                                snapshot_png = bytes(reply["snapshot_png"])
+                                last_snapshot_path = os.path.join(
+                                    snapshot_dir,
+                                    "snapshot_{:04d}_frame_{}.png".format(snapshot_counter, int(tick_frame)),
+                                )
+                                with open(last_snapshot_path, "wb") as f:
+                                    f.write(snapshot_png)
+                                try:
+                                    png_array = np.frombuffer(snapshot_png, dtype=np.uint8)
+                                    snap_bgr = cv2.imdecode(png_array, cv2.IMREAD_COLOR)
+                                    if snap_bgr is not None:
+                                        cv2.imshow("CAA Grid CVT Snapshot", snap_bgr)
+                                        cv2.waitKey(1)
+                                except Exception as exc:
+                                    print("[snapshot-window-warning] {}".format(exc), flush=True)
+                                print("[snapshot] saved {}".format(last_snapshot_path), flush=True)
+                                status += " saved={}".format(os.path.basename(last_snapshot_path))
+                            log_writer.writerow(
+                                [
+                                    time.time(),
+                                    tick_frame,
+                                    round(latest_latency, 3),
+                                    raw_parking,
+                                    raw_vehicle,
+                                    0,
+                                    int((reply.get("seg_positive_pixels") or [0, 0])[0]),
+                                    int((reply.get("seg_positive_pixels") or [0, 0])[1]),
+                                    (
+                                        lidar_summary.get("frame", "")
+                                        if lidar_layer is not None
+                                        else ""
+                                    ),
+                                    int(
+                                        lidar_summary.get(
+                                            "static_point_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(
+                                        lidar_summary.get(
+                                            "static_cell_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(
+                                        lidar_summary.get(
+                                            "blocked_slot_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(bool(lidar_enabled)),
+                                    int(
+                                        lidar_object_summary.get(
+                                            "object_point_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(
+                                        lidar_object_summary.get(
+                                            "object_cell_count",
+                                            0,
+                                        )
+                                    ),
+                                    int(
+                                        (
+                                            lidar_object_summary.get(
+                                                "category_point_counts",
+                                                {},
+                                            )
+                                            or {}
+                                        ).get("vehicle", 0)
+                                    ),
+                                    int(
+                                        (
+                                            lidar_object_summary.get(
+                                                "category_point_counts",
+                                                {},
+                                            )
+                                            or {}
+                                        ).get("pedestrian", 0)
+                                    ),
+                                    int(
+                                        (
+                                            lidar_object_summary.get(
+                                                "category_point_counts",
+                                                {},
+                                            )
+                                            or {}
+                                        ).get("dynamic", 0)
+                                    ),
+                                    round(vehicle.get_transform().location.x, 3),
+                                    round(vehicle.get_transform().location.y, 3),
+                                    round(vehicle.get_transform().rotation.yaw, 3),
+                                    current_weather_name,
+                                    status,
+                                ]
+                            )
+                            log_file.flush()
+                    except Exception as exc:
+                        status = "worker comm error: {}".format(exc)
+                        if autopark_this_inference:
+                            selecting_autopark_slot = False
+                            path_follower.cancel("AUTO ABORT: {}".format(status))
+                        print("[worker-comm-error] {}".format(exc), flush=True)
+                    finally:
+                        pending_snapshot = False
+                        if autopark_this_inference:
+                            pending_autopark = False
+
+            screen.fill((20, 22, 24))
+            blit_cam(screen, font, avm_buffers["front"][0], 0, 0, cam_w, cam_h, CAM_LABELS["front"])
+            blit_cam(screen, font, avm_buffers["rear"][0], cam_w, 0, cam_w, cam_h, CAM_LABELS["rear"])
+            blit_cam(screen, font, avm_buffers["left"][0], 0, cam_h, cam_w, cam_h, CAM_LABELS["left"])
+            blit_cam(screen, font, avm_buffers["right"][0], cam_w, cam_h, cam_w, cam_h, CAM_LABELS["right"])
+            pygame.draw.line(screen, (85, 88, 90), (cam_w, 0), (cam_w, cam_h * 2), 1)
+            pygame.draw.line(screen, (85, 88, 90), (0, cam_h), (cam_w * 2, cam_h), 1)
+
+            display_hybrid_plan = latest_hybrid_plan
+            display_ego_pose = None
+            if path_follower.has_path and (
+                path_follower.active or path_follower.completed or path_follower.aborted
+            ):
+                display_hybrid_plan = (
+                    path_follower.source_plan
+                    if path_follower.source_plan is not None
+                    else latest_hybrid_plan
+                )
+                display_ego_pose = path_follower.actor_pose_in_bev0(
+                    vehicle.get_transform()
+                )
+            draw_bev_panel(
+                screen,
+                font,
+                bev_rect,
+                latest_prediction,
+                latest_oracle,
+                show_oracle,
+                hybrid_plan=display_hybrid_plan,
+                vehicle_specs=vehicle_specs,
+                selecting_slot=selecting_autopark_slot,
+                selected_slot=selected_autopark_slot,
+                ego_display_pose=display_ego_pose,
+            )
+
+            transform = vehicle.get_transform()
+            vel = vehicle.get_velocity()
+            speed = 3.6 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+            lidar_summary = {}
+            if latest_prediction is not None:
+                lidar_summary = (
+                    latest_prediction.get("lidar_object_summary") or {}
+                )
+            lidar_category_points = (
+                lidar_summary.get("category_point_counts") or {}
+            )
+            astar_status = "-"
+            if display_hybrid_plan is not None:
+                astar_mode = "track" if display_hybrid_plan.get("trackable") else "preview"
+                astar_status = "{} {} rev={:.1f}m Rmin={:.1f}m".format(
+                    astar_mode,
+                    str(display_hybrid_plan.get("message", "-")),
+                    float(display_hybrid_plan.get("final_reverse_length_m", 0.0)),
+                    float(display_hybrid_plan.get("min_turning_radius_m", 0.0)),
+                )
+            hud_y = view_h + 8
+            text_lines = [
+                (
+                    "CAA-GRID-CVT SNAPSHOT | model {} | weather {}".format(
+                        current_model_label,
+                        current_weather_name,
+                    ),
+                    (85, 240, 120),
+                ),
+                (
+                    "status={} speed={:.1f}km/h pose=({:.2f},{:.2f},{:.1f})".format(
+                        status,
+                        speed,
+                        transform.location.x,
+                        transform.location.y,
+                        transform.rotation.yaw,
+                    ),
+                    (225, 225, 225),
+                ),
+                (
+                    "R=infer -> click GREEN | L=LiDAR {} all={}/{} V/P/D={}/{}/{} blocked={} | orange/all LiDAR (S/V/P/D labels retained) | A*={}".format(
+                        "ON" if lidar_enabled else "OFF",
+                        int(lidar_summary.get("object_point_count", 0)),
+                        int(lidar_summary.get("object_cell_count", 0)),
+                        int(lidar_category_points.get("vehicle", 0)),
+                        int(lidar_category_points.get("pedestrian", 0)),
+                        int(lidar_category_points.get("dynamic", 0)),
+                        int(lidar_summary.get("blocked_slot_count", 0)),
+                        astar_status[:24],
+                    ),
+                    (185, 195, 198),
+                ),
+            ]
+            for idx, (text, color) in enumerate(text_lines):
+                screen.blit((big_font if idx == 0 else font).render(text, True, color), (12, hud_y + idx * 24))
+            pygame.display.flip()
+            if topdown_camera is not None:
+                show_topdown_window(
+                    topdown_buffer[0],
+                    vehicle,
+                    control,
+                    current_weather_name,
+                    topdown_pedestrian_state,
+                )
+
+    finally:
+        topdown_pedestrian_state["active"] = False
+        try:
+            conn.send({"cmd": "close"})
+            conn.close()
+        except Exception:
+            pass
+        if worker_proc is not None:
+            try:
+                worker_proc.terminate()
+            except Exception:
+                pass
+        try:
+            vehicle.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+        except Exception:
+            pass
+        for cam in avm_cameras.values():
+            destroy_actor(cam)
+        destroy_actor(lidar_sensor)
+        destroy_actor(topdown_camera)
+        for pedestrian in stationary_pedestrians:
+            destroy_actor(pedestrian)
+        for prop in stationary_props:
+            destroy_actor(prop)
+        for parked in parked_vehicles:
+            destroy_actor(parked)
+        destroy_actor(vehicle)
+        world.apply_settings(original_settings)
+        log_file.close()
+        control_log_file.close()
+        try:
+            cv2.destroyWindow("CAA Grid CVT Snapshot")
+        except Exception:
+            pass
+        try:
+            cv2.destroyWindow(pdc.TOPDOWN_WINDOW_NAME)
+        except Exception:
+            pass
+        pygame.quit()
+        print("[done] log_dir={}".format(run_dir), flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

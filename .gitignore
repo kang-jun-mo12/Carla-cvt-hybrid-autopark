@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.python370/
+.venv370/
+.venv-train311/
+.venv/
+venv/
+
+# CARLA distribution and caches
+WindowsNoEditor/
+.egg-cache/
+
+# Model weights: distribute separately or through Git LFS/Release assets
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Runtime outputs
+run-logs/
+logs/
+snapshots/
+reports/
+*.log
+*.out.log
+*.err.log
+
+# Data
+data/
+datasets/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local CARLA download archives
+CARLA_*.zip
+AdditionalMaps_*.zip
