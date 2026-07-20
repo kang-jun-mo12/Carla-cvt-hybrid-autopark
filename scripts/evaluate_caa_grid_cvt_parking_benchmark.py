@@ -1,0 +1,1117 @@
+#!/usr/bin/env python
+"""Run the E2E-Parking paper protocol on the CVT + Hybrid A* system.
+
+Core protocol:
+
+* 16 fixed target slots;
+* six fixed initial poses per target (96 episodes per repeat);
+* 40 simulated seconds per episode;
+* collision, outbound, target/non-target and timeout outcomes;
+* E2E Parking v2 target-success thresholds;
+* APE, AOE, APT and neural-network AIT reporting.
+
+The default map remains this project's deployment environment, CARLA 0.9.15
+Town05. This makes the metric definitions and task layout paper-compatible,
+but it is not a direct leaderboard comparison with CARLA 0.9.11 Town04-Opt.
+"""
+
+from __future__ import print_function
+
+import argparse
+import datetime
+import json
+import math
+import os
+import random
+import sys
+import time
+
+import numpy as np
+
+import carla
+import parking_data_collector as pdc
+import run_caa_grid_cvt_parking_inference as live
+from carla_hybrid_path_follower import FollowerConfig, HybridPathFollower
+from hybrid_astar_bev_planner import vehicle_specs_from_actor
+from lidar_static_bev import (
+    attach_object_layer_to_prediction,
+    attach_static_layer_to_prediction,
+)
+from live_cvt_hybrid_astar import plan_live_cvt_prediction
+from parking_benchmark_metrics import (
+    DEFAULT_LATERAL_TOLERANCE_M,
+    DEFAULT_LONGITUDINAL_TOLERANCE_M,
+    DEFAULT_ORIENTATION_TOLERANCE_DEG,
+    DEFAULT_TIMEOUT_S,
+    PROTOCOL_NAME,
+    append_episode_csv,
+    classify_outcome,
+    format_markdown_summary,
+    pose_errors,
+    summarize_rows,
+    write_summary_json,
+)
+
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+CAMERAS = live.CAMERAS
+INITIAL_POSES = (
+    ("far_left", -7.5),
+    ("middle_left", -5.0),
+    ("near_left", -2.5),
+    ("near_right", 2.5),
+    ("middle_right", 5.0),
+    ("far_right", 7.5),
+)
+WEATHER_VALUES = {
+    # DDP paper order: cloudiness, sun azimuth, sun altitude, fog, wetness,
+    # precipitation, precipitation deposits.
+    "Same": (15.0, 0.0, 75.0, 0.0, 0.0, 0.0, 0.0),
+    "Mild": (35.0, 20.0, 25.0, 2.0, 20.0, 30.0, 20.0),
+    "Large": (45.0, 30.0, 5.0, 3.0, 30.0, 45.0, 30.0),
+}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=2000)
+    parser.add_argument("--town", default="Town05")
+    parser.add_argument("--no-load-world", action="store_true")
+    parser.add_argument("--fps", type=int, default=20)
+    parser.add_argument("--checkpoint", default=live.DEFAULT_CHECKPOINT_5)
+    parser.add_argument("--worker-mode", choices=("wsl", "windows"), default="windows")
+    parser.add_argument("--wsl-distro", default="Ubuntu-24.04")
+    parser.add_argument("--wsl-user", default="root")
+    parser.add_argument("--worker-python", default="/root/.venvs/carla-cvae/bin/python")
+    parser.add_argument(
+        "--windows-worker-python",
+        default=os.environ.get(
+            "CVT_WORKER_PYTHON",
+            live.default_windows_worker_python(),
+        ),
+    )
+    parser.add_argument("--worker-host", default="127.0.0.1")
+    parser.add_argument("--worker-bind-host", default="")
+    parser.add_argument("--worker-port", type=int, default=47673)
+    parser.add_argument("--worker-device", default="auto")
+    parser.add_argument("--authkey", default="caa-grid-cvt")
+    parser.add_argument("--no-auto-start-worker", action="store_true")
+
+    parser.add_argument("--score-threshold", type=float, default=0.18)
+    parser.add_argument("--parking-threshold", type=float, default=0.22)
+    parser.add_argument("--vehicle-threshold", type=float, default=0.18)
+    parser.add_argument("--nms-iou", type=float, default=0.18)
+    parser.add_argument("--top-k", type=int, default=48)
+    parser.add_argument("--seg-threshold", type=float, default=0.50)
+    parser.add_argument("--min-parking-support", type=float, default=0.0)
+    parser.add_argument("--min-vehicle-support", type=float, default=0.0)
+    parser.add_argument("--occupancy-overlap", type=float, default=0.06)
+    parser.add_argument("--no-shape-filter", action="store_true")
+    parser.add_argument("--no-seg-fallback", action="store_true", default=True)
+    parser.add_argument("--no-seg-refine", action="store_true", default=True)
+    parser.add_argument("--seg-fallback-threshold", type=float, default=0.60)
+    parser.add_argument("--seg-fallback-min-mean", type=float, default=0.62)
+    parser.add_argument("--seg-fallback-min-area", type=float, default=3.0)
+    parser.add_argument("--seg-fallback-max-area", type=float, default=34.0)
+    parser.add_argument("--seg-fallback-max-candidates", type=int, default=8)
+    parser.add_argument("--seg-fallback-merge-overlap", type=float, default=0.18)
+    parser.add_argument("--seg-fallback-vehicle-overlap", type=float, default=0.10)
+    parser.add_argument("--seg-refine-threshold", type=float, default=0.50)
+    parser.add_argument("--seg-refine-grow-ratio", type=float, default=1.35)
+    parser.add_argument("--seg-refine-min-support", type=float, default=0.45)
+    parser.add_argument("--seg-refine-max-area", type=float, default=34.0)
+
+    parser.add_argument("--no-lidar-static", action="store_true")
+    parser.add_argument("--lidar-static-min-z", type=float, default=0.08)
+    parser.add_argument("--lidar-static-max-z", type=float, default=2.80)
+    parser.add_argument("--lidar-static-min-component-points", type=int, default=3)
+    parser.add_argument("--lidar-static-safety-margin-m", type=float, default=0.10)
+    parser.add_argument("--lidar-static-slot-min-cells", type=int, default=6)
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=12000.0)
+    parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
+    parser.add_argument("--auto-reverse-speed-kmh", type=float, default=7.5)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=1.5)
+
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument(
+        "--weather-set",
+        choices=("core", "ood"),
+        default="core",
+        help="core=ClearNoon 96-task protocol; ood=Same/Mild/Large, 288 tasks.",
+    )
+    parser.add_argument(
+        "--test-rows",
+        default="lot1_front,lot1_back",
+        help="Two comma-separated Town05 row IDs. Indices 1 through 8 are tested.",
+    )
+    parser.add_argument("--lane-offset-m", type=float, default=5.5)
+    parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--stable-frames", type=int, default=60)
+    parser.add_argument(
+        "--target-match-max-distance-m",
+        type=float,
+        default=1.25,
+    )
+    parser.add_argument(
+        "--lateral-tolerance-m",
+        type=float,
+        default=DEFAULT_LATERAL_TOLERANCE_M,
+    )
+    parser.add_argument(
+        "--longitudinal-tolerance-m",
+        type=float,
+        default=DEFAULT_LONGITUDINAL_TOLERANCE_M,
+    )
+    parser.add_argument(
+        "--orientation-tolerance-deg",
+        type=float,
+        default=DEFAULT_ORIENTATION_TOLERANCE_DEG,
+    )
+    parser.add_argument("--scene-occupancy-probability", type=float, default=0.65)
+    parser.add_argument(
+        "--keep-map-vehicles",
+        action="store_true",
+        help="Keep CARLA's baked-in parked vehicle objects instead of using only the seeded scene.",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--warmup-frames", type=int, default=5)
+    parser.add_argument("--log-dir", default=os.path.join(ROOT, "run-logs"))
+    parser.add_argument("--manifest-only", action="store_true")
+    return parser.parse_args()
+
+
+def slot_by_id():
+    return {
+        str(slot["slot_id"]): slot
+        for slot in pdc.build_parking_slot_specs(pdc.LIDAR_CONFIG)
+    }
+
+
+def selected_test_slots(args, slots):
+    row_ids = [value.strip() for value in str(args.test_rows).split(",") if value.strip()]
+    if len(row_ids) != 2:
+        raise ValueError("--test-rows must contain exactly two row IDs")
+    selected = []
+    for row_id in row_ids:
+        for index in range(1, 9):
+            slot_id = "{}_{:02d}".format(row_id, index)
+            if slot_id not in slots:
+                raise KeyError("test slot is not defined: {}".format(slot_id))
+            selected.append(slots[slot_id])
+    if len(selected) != 16:
+        raise AssertionError("paper protocol requires 16 target slots")
+    return selected
+
+
+def slot_axes(slot):
+    inward, _outward, right, reverse_yaw = pdc.auto_collection_slot_axes(slot)
+    return (
+        np.asarray(inward, dtype=np.float64),
+        np.asarray(right, dtype=np.float64),
+        float(reverse_yaw),
+    )
+
+
+def initial_transform(slot, pose_name, lateral_offset_m, lane_offset_m):
+    del pose_name
+    inward, right, _target_yaw = slot_axes(slot)
+    center = np.asarray([float(slot["x"]), float(slot["y"])], dtype=np.float64)
+    position = center + inward * float(lane_offset_m) + right * float(lateral_offset_m)
+    heading = -math.copysign(1.0, float(lateral_offset_m)) * right
+    yaw = math.degrees(math.atan2(float(heading[1]), float(heading[0])))
+    return carla.Transform(
+        carla.Location(
+            x=float(position[0]),
+            y=float(position[1]),
+            z=float(pdc.SPAWN_Z),
+        ),
+        carla.Rotation(yaw=float(yaw)),
+    )
+
+
+def task_manifest(args, test_slots):
+    weather_names = ["ClearNoon"] if args.weather_set == "core" else ["Same", "Mild", "Large"]
+    tasks = []
+    episode_id = 0
+    for repeat_index in range(int(args.repeats)):
+        for weather_name in weather_names:
+            for slot_index, slot in enumerate(test_slots):
+                scene_seed = int(args.seed) + repeat_index * 1000 + slot_index
+                for pose_name, lateral_offset in INITIAL_POSES:
+                    episode_id += 1
+                    transform = initial_transform(
+                        slot,
+                        pose_name,
+                        lateral_offset,
+                        args.lane_offset_m,
+                    )
+                    _inward, _right, target_yaw = slot_axes(slot)
+                    tasks.append(
+                        {
+                            "episode_id": int(episode_id),
+                            "repeat_index": int(repeat_index + 1),
+                            "weather": weather_name,
+                            "target_slot_id": str(slot["slot_id"]),
+                            "initial_pose_name": pose_name,
+                            "initial_lateral_offset_m": float(lateral_offset),
+                            "scene_seed": int(scene_seed),
+                            "initial_x": float(transform.location.x),
+                            "initial_y": float(transform.location.y),
+                            "initial_yaw_deg": float(transform.rotation.yaw),
+                            "target_x": float(slot["x"]),
+                            "target_y": float(slot["y"]),
+                            "target_yaw_deg": float(target_yaw),
+                        }
+                    )
+    return tasks
+
+
+def set_weather(world, name):
+    if name == "ClearNoon":
+        world.set_weather(carla.WeatherParameters.ClearNoon)
+        return
+    values = WEATHER_VALUES[name]
+    weather = carla.WeatherParameters(
+        cloudiness=float(values[0]),
+        precipitation=float(values[5]),
+        precipitation_deposits=float(values[6]),
+        wind_intensity=0.0,
+        sun_azimuth_angle=float(values[1]),
+        sun_altitude_angle=float(values[2]),
+        fog_density=float(values[3]),
+        fog_distance=1000.0,
+        wetness=float(values[4]),
+    )
+    world.set_weather(weather)
+
+
+def _vehicle_blueprints(bp_lib):
+    output = []
+    for pattern in pdc.PARKED_VEHICLE_FILTERS:
+        found = list(bp_lib.filter(pattern))
+        if found:
+            output.append(found[0])
+    if not output:
+        output = list(bp_lib.filter("vehicle.*"))
+    return output
+
+
+def destroy_actors(actors):
+    for actor in list(actors or []):
+        live.destroy_actor(actor)
+
+
+def spawn_scene_vehicles(world, bp_lib, all_slots, target_slot, seed, probability):
+    rng = random.Random(int(seed))
+    blueprints = _vehicle_blueprints(bp_lib)
+    if not blueprints:
+        raise RuntimeError("no parked-vehicle blueprints")
+    target_row_prefix = "lot1_" if str(target_slot["row"]).startswith("lot1_") else str(target_slot["row"]).split("_")[0] + "_"
+    scene_slots = [
+        slot
+        for slot in all_slots.values()
+        if str(slot.get("row", "")).startswith(target_row_prefix)
+    ]
+    target_index = int(target_slot.get("slot_index", target_slot.get("offset", -99)))
+    actors = []
+    for slot in scene_slots:
+        if str(slot["slot_id"]) == str(target_slot["slot_id"]):
+            continue
+        slot_index = int(slot.get("slot_index", slot.get("offset", -99)))
+        adjacent = (
+            str(slot.get("row")) == str(target_slot.get("row"))
+            and abs(slot_index - target_index) == 1
+        )
+        if not adjacent and rng.random() > float(probability):
+            continue
+        blueprint = blueprints[rng.randrange(len(blueprints))]
+        if blueprint.has_attribute("role_name"):
+            blueprint.set_attribute("role_name", "benchmark_parked_obstacle")
+        if blueprint.has_attribute("color"):
+            colors = blueprint.get_attribute("color").recommended_values
+            if colors:
+                blueprint.set_attribute("color", colors[rng.randrange(len(colors))])
+        actor = world.try_spawn_actor(
+            blueprint,
+            carla.Transform(
+                carla.Location(
+                    x=float(slot["x"]),
+                    y=float(slot["y"]),
+                    z=float(pdc.PARKED_Z),
+                ),
+                carla.Rotation(yaw=float(slot["yaw"])),
+            ),
+        )
+        if actor is None:
+            continue
+        actor.set_simulate_physics(False)
+        actor.set_autopilot(False)
+        actor.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+        actors.append(actor)
+    return actors
+
+
+def teleport_vehicle(vehicle, transform):
+    vehicle.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+    try:
+        vehicle.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+        vehicle.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+    except Exception:
+        pass
+    vehicle.set_transform(transform)
+
+
+def ego_to_world_xy(point, transform):
+    x, y = float(point[0]), float(point[1])
+    yaw = math.radians(float(transform.rotation.yaw))
+    return (
+        float(transform.location.x) + math.cos(yaw) * x - math.sin(yaw) * y,
+        float(transform.location.y) + math.sin(yaw) * x + math.cos(yaw) * y,
+    )
+
+
+def match_target_prediction(prediction, target_slot, ego_transform, max_distance_m):
+    candidates = []
+    for slot in prediction.get("free_slots") or []:
+        center = slot.get("center_xy") or []
+        if len(center) < 2:
+            continue
+        world_x, world_y = ego_to_world_xy(center, ego_transform)
+        distance = math.hypot(
+            world_x - float(target_slot["x"]),
+            world_y - float(target_slot["y"]),
+        )
+        candidates.append((distance, slot, world_x, world_y))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda item: item[0])
+    distance, slot, world_x, world_y = candidates[0]
+    if float(distance) > float(max_distance_m):
+        return None, float(distance)
+    selected = dict(slot)
+    selected["benchmark_target_slot_id"] = str(target_slot["slot_id"])
+    selected["benchmark_world_center"] = [float(world_x), float(world_y)]
+    return selected, float(distance)
+
+
+def nearest_slot_result(transform, slots):
+    x = float(transform.location.x)
+    y = float(transform.location.y)
+    yaw = float(transform.rotation.yaw)
+    candidates = []
+    for slot in slots.values():
+        _inward, _right, target_yaw = slot_axes(slot)
+        errors = pose_errors(
+            x,
+            y,
+            yaw,
+            float(slot["x"]),
+            float(slot["y"]),
+            target_yaw,
+        )
+        candidates.append(
+            (
+                float(errors["position_error_m"]),
+                str(slot["slot_id"]),
+                slot,
+                errors,
+            )
+        )
+    return min(candidates, key=lambda item: item[0])
+
+
+def center_inside_slot(transform, slot):
+    return bool(
+        pdc.point_in_polygon_xy(
+            (float(transform.location.x), float(transform.location.y)),
+            np.asarray(slot["polygon_world"], dtype=np.float32),
+        )
+    )
+
+
+def vehicle_inside_parking_area(vehicle, lot_polygon):
+    footprint = pdc.actor_footprint_world_points(vehicle)[:, :2]
+    return all(
+        pdc.point_in_polygon_xy((float(point[0]), float(point[1])), lot_polygon)
+        for point in footprint
+    )
+
+
+def max_collision_impulse(events):
+    return max(
+        [float(event.get("impulse_norm", 0.0)) for event in events] or [0.0]
+    )
+
+
+def make_timeout_row(
+    task,
+    args,
+    target_slot,
+    transform,
+    worker_status,
+    map_name,
+    reason,
+    inference_time_s=None,
+    planner_time_s=None,
+    collision_events=None,
+):
+    collision_events = list(collision_events or [])
+    _inward, _right, target_yaw = slot_axes(target_slot)
+    errors = pose_errors(
+        float(transform.location.x),
+        float(transform.location.y),
+        float(transform.rotation.yaw),
+        float(target_slot["x"]),
+        float(target_slot["y"]),
+        target_yaw,
+    )
+    return {
+        "protocol": PROTOCOL_NAME,
+        "evaluation_mode": "fixed_protocol",
+        **task,
+        "start_frame": "",
+        "end_frame": "",
+        "start_sim_time_s": "",
+        "end_sim_time_s": "",
+        "duration_s": float(args.timeout_s),
+        "target_x": float(target_slot["x"]),
+        "target_y": float(target_slot["y"]),
+        "target_yaw_deg": float(target_yaw),
+        "final_x": float(transform.location.x),
+        "final_y": float(transform.location.y),
+        "final_yaw_deg": float(transform.rotation.yaw),
+        "nearest_slot_id": "",
+        "nearest_slot_position_error_m": "",
+        **errors,
+        "inference_time_s": "" if inference_time_s is None else float(inference_time_s),
+        "planner_time_s": "" if planner_time_s is None else float(planner_time_s),
+        "collision_count": int(len(collision_events)),
+        "max_collision_impulse": max_collision_impulse(collision_events),
+        "outcome": "collision" if collision_events else "timeout",
+        "success": 0,
+        "termination_reason": str(reason),
+        "model_label": "5:fullweather-stage3",
+        "checkpoint": str(args.checkpoint),
+        "checkpoint_epoch": worker_status.get("epoch", ""),
+        "checkpoint_val_loss": worker_status.get("val_loss", ""),
+        "carla_version": getattr(carla, "__version__", "unknown"),
+        "map_name": str(map_name),
+    }
+
+
+def infer_prediction(
+    args,
+    conn,
+    world,
+    vehicle,
+    avm_buffers,
+    lidar_sensor,
+    lidar_buffer,
+    lidar_transform,
+    parked_vehicles,
+    environment_vehicle_objects,
+):
+    tick_frame = world.tick()
+    if not live.wait_for_camera_frame(tick_frame, avm_buffers, timeout_s=2.0):
+        raise RuntimeError("camera frame timeout")
+    lidar_layer = None
+    if lidar_sensor is not None:
+        sample, _synced = live.wait_for_lidar_sample(
+            tick_frame,
+            lidar_buffer,
+            timeout_s=1.0,
+        )
+        vehicle_ids, pedestrian_ids = live.semantic_lidar_actor_id_sets(
+            world,
+            ego_vehicle=vehicle,
+            known_vehicles=parked_vehicles,
+        )
+        lidar_layer = live.lidar_layer_for_sample(
+            sample,
+            lidar_transform,
+            args,
+            vehicle_object_ids=vehicle_ids,
+            pedestrian_object_ids=pedestrian_ids,
+            environment_vehicle_boxes_ego=live.environment_vehicle_boxes_in_ego(
+                environment_vehicle_objects,
+                vehicle.get_transform(),
+            ),
+        )
+    conn.send(
+        {
+            "cmd": "predict",
+            "frame": int(tick_frame),
+            "images_bgr": live.stack_camera_frames(avm_buffers),
+            "make_visualization": False,
+            "lidar_static_mask": None,
+            "lidar_object_category_labels": None,
+        }
+    )
+    reply = conn.recv()
+    if not reply.get("ok"):
+        raise RuntimeError(reply.get("error", reply))
+    if lidar_layer is not None:
+        attach_static_layer_to_prediction(
+            reply,
+            lidar_layer,
+            pdc.LIDAR_CONFIG,
+            slot_min_cells=int(args.lidar_static_slot_min_cells),
+        )
+        attach_object_layer_to_prediction(
+            reply,
+            lidar_layer["all_objects"],
+            pdc.LIDAR_CONFIG,
+            slot_min_cells=int(args.lidar_static_slot_min_cells),
+        )
+    return reply, int(tick_frame)
+
+
+def run_driving_episode(
+    args,
+    world,
+    vehicle,
+    follower,
+    plan,
+    target_slot,
+    all_slots,
+    collision_buffer,
+):
+    follower.start(plan, vehicle.get_transform())
+    start_snapshot = world.get_snapshot()
+    start_frame = int(start_snapshot.frame)
+    start_sim_time = float(start_snapshot.timestamp.elapsed_seconds)
+    stable_frames = 0
+    timed_out = False
+    outbound = False
+    termination_reason = ""
+    collision_buffer["events"] = []
+    collision_buffer["last_event"] = None
+    collision_buffer["count"] = 0
+    lot_polygon = pdc.parking_lot_polygon_world()
+
+    while True:
+        snapshot = world.get_snapshot()
+        sim_time = float(snapshot.timestamp.elapsed_seconds)
+        elapsed = sim_time - start_sim_time
+        if elapsed >= float(args.timeout_s):
+            timed_out = True
+            termination_reason = "40s_timeout"
+            break
+        if collision_buffer.get("events"):
+            termination_reason = "collision"
+            break
+
+        transform = vehicle.get_transform()
+        speed = live.vehicle_speed_kmh(vehicle)
+        command = follower.update(transform, speed, dt=1.0 / float(args.fps))
+        control = carla.VehicleControl(
+            throttle=float(command["throttle"]),
+            brake=float(command["brake"]),
+            steer=float(command["steer"]),
+            reverse=bool(command["reverse"]),
+            hand_brake=bool(command.get("hand_brake", False)),
+            manual_gear_shift=False,
+        )
+        vehicle.apply_control(control)
+        world.tick()
+
+        transform = vehicle.get_transform()
+        if not vehicle_inside_parking_area(vehicle, lot_polygon):
+            outbound = True
+            termination_reason = "left_parking_area"
+            break
+
+        _distance, nearest_id, nearest_slot, nearest_errors = nearest_slot_result(
+            transform,
+            all_slots,
+        )
+        stopped_in_slot = bool(
+            live.vehicle_speed_kmh(vehicle) <= 0.35
+            and center_inside_slot(transform, nearest_slot)
+            and nearest_errors["lateral_error_m"] <= float(args.lateral_tolerance_m)
+            and nearest_errors["longitudinal_error_m"]
+            <= float(args.longitudinal_tolerance_m)
+            and nearest_errors["orientation_error_deg"]
+            <= float(args.orientation_tolerance_deg)
+        )
+        stable_frames = stable_frames + 1 if stopped_in_slot else 0
+        if stable_frames >= int(args.stable_frames):
+            termination_reason = (
+                "stable_target_slot"
+                if nearest_id == str(target_slot["slot_id"])
+                else "stable_non_target_slot"
+            )
+            break
+        if follower.aborted:
+            timed_out = True
+            termination_reason = str(follower.message)
+            break
+
+    vehicle.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+    end_snapshot = world.get_snapshot()
+    return {
+        "start_frame": start_frame,
+        "end_frame": int(end_snapshot.frame),
+        "start_sim_time_s": start_sim_time,
+        "end_sim_time_s": float(end_snapshot.timestamp.elapsed_seconds),
+        "duration_s": float(end_snapshot.timestamp.elapsed_seconds) - start_sim_time,
+        "timed_out": bool(timed_out),
+        "outbound": bool(outbound),
+        "termination_reason": termination_reason,
+        "collision_events": list(collision_buffer.get("events", [])),
+    }
+
+
+def complete_episode_row(
+    task,
+    args,
+    target_slot,
+    all_slots,
+    vehicle,
+    run_result,
+    inference_time_s,
+    planner_time_s,
+    worker_status,
+    map_name,
+):
+    transform = vehicle.get_transform()
+    _inward, _right, target_yaw = slot_axes(target_slot)
+    target_errors = pose_errors(
+        float(transform.location.x),
+        float(transform.location.y),
+        float(transform.rotation.yaw),
+        float(target_slot["x"]),
+        float(target_slot["y"]),
+        float(target_yaw),
+    )
+    nearest_distance, nearest_id, nearest_slot, nearest_errors = nearest_slot_result(
+        transform,
+        all_slots,
+    )
+    collision_events = list(run_result["collision_events"])
+    outcome = classify_outcome(
+        target_errors,
+        nearest_slot_is_target=nearest_id == str(target_slot["slot_id"]),
+        nearest_slot_errors=nearest_errors,
+        collision_count=len(collision_events),
+        outbound=run_result["outbound"],
+        # The vehicle must satisfy the configured stable-frame requirement
+        # before the deadline. Merely being stopped in a slot at 40 s does not
+        # turn an expired attempt into a success.
+        timed_out=bool(run_result["timed_out"]),
+        lateral_tolerance_m=args.lateral_tolerance_m,
+        longitudinal_tolerance_m=args.longitudinal_tolerance_m,
+        orientation_tolerance_deg=args.orientation_tolerance_deg,
+    )
+    return {
+        "protocol": PROTOCOL_NAME,
+        "evaluation_mode": "fixed_protocol",
+        **task,
+        **run_result,
+        "target_x": float(target_slot["x"]),
+        "target_y": float(target_slot["y"]),
+        "target_yaw_deg": float(target_yaw),
+        "final_x": float(transform.location.x),
+        "final_y": float(transform.location.y),
+        "final_yaw_deg": float(transform.rotation.yaw),
+        "nearest_slot_id": str(nearest_id),
+        "nearest_slot_position_error_m": float(nearest_distance),
+        **target_errors,
+        "inference_time_s": float(inference_time_s),
+        "planner_time_s": float(planner_time_s),
+        "collision_count": int(len(collision_events)),
+        "max_collision_impulse": max_collision_impulse(collision_events),
+        "outcome": outcome,
+        "success": int(outcome == "target_success"),
+        "termination_reason": str(run_result["termination_reason"]),
+        "model_label": "5:fullweather-stage3",
+        "checkpoint": str(args.checkpoint),
+        "checkpoint_epoch": worker_status.get("epoch", ""),
+        "checkpoint_val_loss": worker_status.get("val_loss", ""),
+        "carla_version": getattr(carla, "__version__", "unknown"),
+        "map_name": str(map_name),
+    }
+
+
+def build_run_dir(args):
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(
+        os.path.abspath(args.log_dir),
+        "caa_grid_cvt_benchmark_{}".format(stamp),
+    )
+    if not os.path.isdir(run_dir):
+        os.makedirs(run_dir)
+    return run_dir
+
+
+def main():
+    args = parse_args()
+    if int(args.repeats) <= 0:
+        raise ValueError("--repeats must be positive")
+    all_slots = slot_by_id()
+    test_slots = selected_test_slots(args, all_slots)
+    tasks = task_manifest(args, test_slots)
+    run_dir = build_run_dir(args)
+    episodes_path = os.path.join(run_dir, "benchmark_episodes.csv")
+    protocol_path = os.path.join(run_dir, "benchmark_protocol.json")
+    summary_path = os.path.join(run_dir, "benchmark_summary.json")
+    with open(protocol_path, "w") as stream:
+        json.dump(
+            {
+                "protocol": PROTOCOL_NAME,
+                "args": vars(args),
+                "initial_poses": list(INITIAL_POSES),
+                "test_slots": [str(slot["slot_id"]) for slot in test_slots],
+                "task_count": len(tasks),
+                "tasks": tasks,
+            },
+            stream,
+            indent=2,
+        )
+        stream.write("\n")
+    print(
+        "[BENCHMARK] protocol={} tasks={} repeats={} weather_set={} run_dir={}".format(
+            PROTOCOL_NAME,
+            len(tasks),
+            args.repeats,
+            args.weather_set,
+            run_dir,
+        ),
+        flush=True,
+    )
+    if args.manifest_only:
+        print("[BENCHMARK] manifest-only complete: {}".format(protocol_path), flush=True)
+        return 0
+
+    worker_proc = None
+    conn = None
+    world = None
+    original_settings = None
+    vehicle = None
+    avm_cameras = {}
+    lidar_sensor = None
+    collision_sensor = None
+    scene_vehicles = []
+    disabled_environment_vehicle_ids = set()
+    rows = []
+    try:
+        worker_proc = live.start_worker(args)
+        conn, worker_status = live.connect_worker(args)
+        client = carla.Client(args.host, args.port)
+        client.set_timeout(30.0)
+        world = client.get_world() if args.no_load_world else client.load_world(args.town)
+        map_name = world.get_map().name
+        original_settings = world.get_settings()
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = 1.0 / float(args.fps)
+        world.apply_settings(settings)
+        bp_lib = world.get_blueprint_library()
+        if not args.keep_map_vehicles:
+            try:
+                environment_vehicle_objects = world.get_environment_objects(
+                    carla.CityObjectLabel.Vehicles
+                )
+                disabled_environment_vehicle_ids = {
+                    int(item.id) for item in environment_vehicle_objects
+                }
+                if disabled_environment_vehicle_ids:
+                    world.enable_environment_objects(
+                        disabled_environment_vehicle_ids,
+                        False,
+                    )
+                environment_vehicle_objects = []
+                print(
+                    "[BENCHMARK] disabled baked-in vehicle objects={}".format(
+                        len(disabled_environment_vehicle_ids)
+                    ),
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    "[BENCHMARK WARNING] could not disable baked-in vehicles: {}".format(
+                        exc
+                    ),
+                    flush=True,
+                )
+                environment_vehicle_objects = pdc.collect_static_car_environment_objects(
+                    world,
+                    cfg=pdc.LIDAR_CONFIG,
+                )
+        else:
+            environment_vehicle_objects = pdc.collect_static_car_environment_objects(
+                world,
+                cfg=pdc.LIDAR_CONFIG,
+            )
+
+        vehicle_bp = bp_lib.filter(pdc.VEHICLE_FILTER)[0]
+        vehicle = world.spawn_actor(
+            vehicle_bp,
+            initial_transform(test_slots[0], INITIAL_POSES[0][0], INITIAL_POSES[0][1], args.lane_offset_m),
+        )
+        vehicle_specs = vehicle_specs_from_actor(vehicle, pdc.LIDAR_CONFIG)
+        follower = HybridPathFollower(
+            vehicle_specs,
+            FollowerConfig(
+                forward_speed_kmh=float(args.auto_forward_speed_kmh),
+                reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
+                terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
+            ),
+        )
+
+        avm_buffers = {name: [None, None, None] for name in CAMERAS}
+        for name, (location, rotation) in pdc.AVM_CONFIGS.items():
+            camera = pdc.spawn_rgb_camera(
+                world,
+                bp_lib,
+                vehicle,
+                carla.Transform(location, rotation),
+                int(pdc.AVM_WIDTH),
+                int(pdc.AVM_HEIGHT),
+                str(pdc.AVM_FOV),
+            )
+            camera.listen(pdc.make_camera_callback(avm_buffers[name]))
+            avm_cameras[name] = camera
+
+        lidar_buffer = {"sample": None}
+        lidar_transform = None
+        if not args.no_lidar_static:
+            lidar_sensor, lidar_transform = live.spawn_static_semantic_lidar(
+                world,
+                bp_lib,
+                vehicle,
+                pdc.LIDAR_CONFIG,
+            )
+            live.set_semantic_lidar_enabled(
+                lidar_sensor,
+                True,
+                live.make_static_semantic_lidar_callback(lidar_buffer),
+                lidar_buffer,
+            )
+
+        collision_buffer = {"events": [], "last_event": None, "count": 0}
+        collision_sensor = world.spawn_actor(
+            bp_lib.find("sensor.other.collision"),
+            carla.Transform(),
+            attach_to=vehicle,
+        )
+        collision_sensor.listen(pdc.make_collision_callback(collision_buffer))
+
+        test_slots_by_id = {str(slot["slot_id"]): slot for slot in test_slots}
+        active_scene_key = None
+        total = len(tasks)
+        for task_index, task in enumerate(tasks, start=1):
+            target_slot = test_slots_by_id[str(task["target_slot_id"])]
+            start_transform = carla.Transform(
+                carla.Location(
+                    x=float(task["initial_x"]),
+                    y=float(task["initial_y"]),
+                    z=float(pdc.SPAWN_Z),
+                ),
+                carla.Rotation(yaw=float(task["initial_yaw_deg"])),
+            )
+            scene_key = (
+                int(task["repeat_index"]),
+                str(task["weather"]),
+                str(task["target_slot_id"]),
+                int(task["scene_seed"]),
+            )
+            if scene_key != active_scene_key:
+                destroy_actors(scene_vehicles)
+                scene_vehicles = []
+                # Move the ego out of the parking rows before spawning the next
+                # deterministic scene. Otherwise its previous final pose can
+                # make an intended parked obstacle fail to spawn.
+                teleport_vehicle(vehicle, start_transform)
+                world.tick()
+                set_weather(world, task["weather"])
+                scene_vehicles = spawn_scene_vehicles(
+                    world,
+                    bp_lib,
+                    all_slots,
+                    target_slot,
+                    task["scene_seed"],
+                    args.scene_occupancy_probability,
+                )
+                active_scene_key = scene_key
+                world.tick()
+
+            follower.clear("episode_reset")
+            collision_buffer["events"] = []
+            collision_buffer["last_event"] = None
+            collision_buffer["count"] = 0
+            teleport_vehicle(vehicle, start_transform)
+            for buffer in avm_buffers.values():
+                buffer[:] = [None, None, None]
+            lidar_buffer["sample"] = None
+            for _ in range(max(1, int(args.warmup_frames))):
+                frame = world.tick()
+                live.wait_for_camera_frame(frame, avm_buffers, timeout_s=2.0)
+            collision_buffer["events"] = []
+            collision_buffer["last_event"] = None
+            collision_buffer["count"] = 0
+            print(
+                "[BENCH {:03d}/{:03d} START] repeat={} weather={} target={} pose={} seed={}".format(
+                    task_index,
+                    total,
+                    task["repeat_index"],
+                    task["weather"],
+                    task["target_slot_id"],
+                    task["initial_pose_name"],
+                    task["scene_seed"],
+                ),
+                flush=True,
+            )
+
+            try:
+                prediction, _frame = infer_prediction(
+                    args,
+                    conn,
+                    world,
+                    vehicle,
+                    avm_buffers,
+                    lidar_sensor,
+                    lidar_buffer,
+                    lidar_transform,
+                    scene_vehicles,
+                    environment_vehicle_objects,
+                )
+                inference_time_s = float(prediction.get("latency_ms", 0.0)) / 1000.0
+                matched_slot, match_distance = match_target_prediction(
+                    prediction,
+                    target_slot,
+                    vehicle.get_transform(),
+                    args.target_match_max_distance_m,
+                )
+                if matched_slot is None:
+                    row = make_timeout_row(
+                        task,
+                        args,
+                        target_slot,
+                        vehicle.get_transform(),
+                        worker_status,
+                        map_name,
+                        "target_detection_failure nearest_m={}".format(match_distance),
+                        inference_time_s=inference_time_s,
+                    )
+                else:
+                    plan = plan_live_cvt_prediction(
+                        prediction,
+                        vehicle_specs=vehicle_specs,
+                        bev_cfg=live.BEV_CFG,
+                        max_time_s=max(0.01, float(args.hybrid_path_time_ms) / 1000.0),
+                        start_direction=1,
+                        target_slot=matched_slot,
+                        forward_speed_kmh=float(args.auto_forward_speed_kmh),
+                        reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
+                        terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
+                        initial_speed_kmh=0.0,
+                    )
+                    planner_time_s = float(plan.get("elapsed_s", 0.0))
+                    if not plan.get("trackable"):
+                        row = make_timeout_row(
+                            task,
+                            args,
+                            target_slot,
+                            vehicle.get_transform(),
+                            worker_status,
+                            map_name,
+                            "planner_failure: {}".format(plan.get("message", "")),
+                            inference_time_s=inference_time_s,
+                            planner_time_s=planner_time_s,
+                        )
+                    else:
+                        run_result = run_driving_episode(
+                            args,
+                            world,
+                            vehicle,
+                            follower,
+                            plan,
+                            target_slot,
+                            all_slots,
+                            collision_buffer,
+                        )
+                        row = complete_episode_row(
+                            task,
+                            args,
+                            target_slot,
+                            all_slots,
+                            vehicle,
+                            run_result,
+                            inference_time_s,
+                            planner_time_s,
+                            worker_status,
+                            map_name,
+                        )
+            except Exception as exc:
+                row = make_timeout_row(
+                    task,
+                    args,
+                    target_slot,
+                    vehicle.get_transform(),
+                    worker_status,
+                    map_name,
+                    "episode_exception: {}".format(exc),
+                    collision_events=collision_buffer.get("events", []),
+                )
+                print("[BENCH ERROR] {}".format(exc), flush=True)
+
+            append_episode_csv(episodes_path, row)
+            rows.append(row)
+            print(
+                "[BENCH {:03d}/{:03d} RESULT] outcome={} duration={:.2f}s pos={:.3f}m yaw={:.3f}deg infer={}".format(
+                    task_index,
+                    total,
+                    row["outcome"],
+                    float(row.get("duration_s") or 0.0),
+                    float(row.get("position_error_m") or 0.0),
+                    float(row.get("orientation_error_deg") or 0.0),
+                    row.get("inference_time_s", ""),
+                ),
+                flush=True,
+            )
+
+        summary = summarize_rows(rows)
+        write_summary_json(summary_path, summary)
+        print("[BENCHMARK COMPLETE]\n{}".format(format_markdown_summary(summary)), flush=True)
+        print("[BENCHMARK] episodes={}".format(episodes_path), flush=True)
+        print("[BENCHMARK] summary={}".format(summary_path), flush=True)
+        return 0
+    finally:
+        if vehicle is not None:
+            try:
+                vehicle.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+            except Exception:
+                pass
+        destroy_actors(scene_vehicles)
+        for camera in avm_cameras.values():
+            live.destroy_actor(camera)
+        live.destroy_actor(lidar_sensor)
+        live.destroy_actor(collision_sensor)
+        live.destroy_actor(vehicle)
+        if world is not None and original_settings is not None:
+            if disabled_environment_vehicle_ids:
+                try:
+                    world.enable_environment_objects(
+                        disabled_environment_vehicle_ids,
+                        True,
+                    )
+                except Exception:
+                    pass
+            world.apply_settings(original_settings)
+        if conn is not None:
+            try:
+                conn.send({"cmd": "close"})
+                conn.close()
+            except Exception:
+                pass
+        if worker_proc is not None:
+            try:
+                worker_proc.terminate()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

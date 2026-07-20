@@ -375,8 +375,16 @@ class HybridPathFollower:
         pursuit = math.atan2(2.0 * self.wheel_base * local_y, distance_sq)
         heading_error = wrap_pi(float(target[2]) - rear[2])
         planned_steer = float(target[4]) if len(target) >= 5 else 0.0
-        bicycle_steer = 0.72 * pursuit + 0.18 * planned_steer + 0.38 * float(direction) * heading_error
-        bicycle_steer = clamp(bicycle_steer, -self.max_bicycle_steer, self.max_bicycle_steer)
+        desired_bicycle_steer = (
+            0.72 * pursuit
+            + 0.18 * planned_steer
+            + 0.38 * float(direction) * heading_error
+        )
+        bicycle_steer = clamp(
+            desired_bicycle_steer,
+            -self.max_bicycle_steer,
+            self.max_bicycle_steer,
+        )
         if abs(bicycle_steer) < 1e-3:
             bicycle_steer = 0.0
         carla_steer = self._carla_steer(bicycle_steer, speed_kmh)
@@ -427,9 +435,27 @@ class HybridPathFollower:
             "reverse": bool(direction < 0),
             "hand_brake": False,
             "status": self.message,
+            "phase": phase,
             "path_error_m": float(path_error),
+            "heading_error_deg": math.degrees(float(heading_error)),
+            "final_yaw_error_deg": float(final_yaw_error),
+            "nearest_index": int(nearest),
             "target_index": int(target_index),
+            "lookahead_m": float(lookahead),
+            "trajectory_speed_kmh": (
+                abs(float(target[5]))
+                if has_planned_speed
+                else float(target_speed)
+            ),
             "planned_speed_kmh": float(target_speed),
+            "desired_bicycle_steer_deg": math.degrees(
+                float(desired_bicycle_steer)
+            ),
+            "limited_bicycle_steer_deg": math.degrees(
+                float(bicycle_steer)
+            ),
+            "steer_rate_limited": False,
+            "reacquired": False,
         }
 
     def plan_in_current_ego(self, vehicle_transform):

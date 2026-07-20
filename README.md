@@ -29,6 +29,8 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 .
 ├─ scripts/
 │  ├─ run_caa_grid_cvt_parking_inference.py
+│  ├─ evaluate_caa_grid_cvt_parking_benchmark.py
+│  ├─ summarize_parking_benchmark.py
 │  ├─ caa_grid_cvt_parking_inference_worker.py
 │  ├─ lidar_static_bev.py
 │  ├─ live_cvt_hybrid_astar.py
@@ -43,6 +45,7 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 ├─ start_model5.ps1
 ├─ start_model4.ps1
 ├─ run_caa_grid_cvt_parking_inference.ps1
+├─ run_paper_benchmark.ps1           # 논문식 96/384회 자동 평가
 ├─ run_carla_python370.ps1
 ├─ requirements-carla370.txt
 └─ requirements-worker.txt
@@ -135,19 +138,68 @@ Stage 3의 `val_loss`는 segmentation focal+dice, center heatmap, objectness, cl
 
 ## 성능 및 검증 결과
 
+### 공식 폐루프 결과
+
+| 모델 | 프로토콜 | 에피소드 | TSR | CR | APE | AOE | APT | 상태 |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 최종 Model 5 | 고정 16 슬롯 × 6 초기 자세 | 96회/반복 | — | — | — | — | — | **최종 체크포인트 평가 대기** |
+
+아직 빈 칸을 추정치로 채우지 않습니다. 현재 진행 중인 Model 5 학습에서 최종 `best.pt`가 확정된 뒤 아래 자동 평가기를 실행하고, 생성된 `benchmark_episodes.csv`와 `benchmark_summary.json`을 근거로 표를 갱신합니다.
+
+### 논문식 고정 시험
+
+[E2E Parking Dataset v2](https://arxiv.org/html/2504.10812)와 [CAA-Policy](https://arxiv.org/html/2509.11090)의 폐루프 평가 구조를 다음과 같이 적용했습니다.
+
+- 고정 목표 슬롯 16개 × 고정 초기 자세 6개 = 날씨당 96개 에피소드
+- 최종 모델은 동일한 96개 과제를 4회 반복 = 384개 에피소드
+- 전진·후진 최대 속도 7.5km/h, 에피소드 제한 40초
+- 목표 슬롯 좌표계 기준 횡 오차 `≤0.6m`, 종 오차 `≤1.0m`, yaw 오차 `≤10°`
+- CARLA collision sensor, 차량 전체 footprint의 주차장 이탈, 목표/비목표 슬롯과 timeout을 상호 배타적으로 기록
+- TSR, TFR, NTSR, NTFR, CR, OR, TR, APE, AOE, APT, AIT 자동 집계
+
+96회 기본 시험:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
+  -StartCarla -WeatherSet core -Repeats 1
+```
+
+최종 384회 시험:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
+  -StartCarla -WeatherSet core -Repeats 4
+```
+
+Same/Mild/Large 날씨 일반화 시험은 `-WeatherSet ood`로 실행합니다. 매 에피소드의 진행 상황과 결과가 터미널에 즉시 출력되고 원본 CSV가 `run-logs/caa_grid_cvt_benchmark_<timestamp>/`에 저장됩니다.
+
+```powershell
+python scripts\summarize_parking_benchmark.py `
+  run-logs\caa_grid_cvt_benchmark_<timestamp> --format markdown
+```
+
+이 저장소는 실제 배포 환경인 CARLA `0.9.15` `Town05`를 사용합니다. 참고 논문의 CARLA `0.9.11` `Town04/Town04-Opt`와 지표·반복 구조는 맞췄지만 맵과 simulator 버전이 다르므로 논문 leaderboard의 직접 재현 또는 순위 비교로 표기하지 않습니다. 고정 좌표, seed, 날씨 값과 판정 순서는 [CARLA 논문식 주차 벤치마크](docs/PARKING_BENCHMARK_KR.md)에 기록했습니다.
+
+### 학습 및 지연시간 참고값
+
 | 항목 | 결과 | 측정 범위 |
 |---|---:|---|
 | Model 5 best validation loss | **0.0438754910** | epoch 21, 2,160개 검증 샘플의 Stage 3 복합 손실 |
-| Model 5 계열 live worker warm latency | median **91.7ms**, p95 **97.4ms**, mean **90.5ms** | RTX 5070 Ti 16GB, warm 32회, 전처리·forward·후처리 포함 |
+| Model 5 epoch 18 live worker warm latency | median **91.7ms**, p95 **97.4ms**, mean **90.5ms** | RTX 5070 Ti 16GB, warm 32회, 전처리·forward·후처리 포함 |
 | 첫 요청 warm-up latency | 389.4ms | 같은 live 세션의 CUDA 초기화 포함 첫 요청 |
-| 폐루프 자동주차 완료 시간 | 약 **9.25초** | rolling-BEV bicycle-model 폐루프 시뮬레이션 |
-| 최고 후진 속도 | **4.81km/h** | 같은 폐루프 시뮬레이션 |
-| 최종 위치 오차 | 약 **0.14m** | 같은 폐루프 시뮬레이션 |
-| 자동 테스트 | 회귀 테스트 **51개** + 3클래스 schema smoke test 통과 | 카메라 저장, LiDAR, Hybrid A*, 추종, 날씨, 체크포인트 전환 |
 
-Live latency는 `2026-07-20 13:41:51` 세션의 Model 5 계열 체크포인트로 기록한 값입니다. 첫 요청을 제외한 32회의 범위는 `84.1~98.7ms`였으며, 선택한 실행 옵션에 따라 스냅샷 생성 비용이 포함됩니다. GPU, CUDA/PyTorch 버전, worker 모드, 시각화 및 다른 GPU 작업에 따라 달라질 수 있습니다.
+`val_loss`는 mAP, IoU 또는 실제 주차 성공률이 아니라 학습에 사용한 가중 복합 손실입니다. 지연시간도 epoch 18 개발 세션의 공학 참고값이며 최종 체크포인트의 공식 AIT가 아닙니다.
 
-`val_loss`는 mAP, IoU 또는 실제 주차 성공률이 아니라 학습에 사용한 가중 복합 손실입니다. 아직 동일한 고정 평가셋의 클래스별 IoU/mAP, 날씨별 end-to-end 주차 성공률, 충돌률은 공개 벤치마크로 산출하지 않았습니다. 따라서 현재 수치는 모델 학습 상태와 시스템 회귀 검증을 설명하는 근거로 사용하고, 실제 차량 성능을 보장하는 지표로 해석하지 않아야 합니다.
+### 관련 CARLA 주차 연구와 참고 비교
+
+| 시스템 | 평가 조건 | TSR | CR | APE | AOE | APT | AIT |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [E2E Parking Gen2B](https://arxiv.org/html/2504.10812) | CARLA 0.9.11, 384회, 7.5km/h | 85.156% | 2.865% | 0.237m | 0.335° | 22.08s | 0.079s |
+| [CAA-Policy](https://arxiv.org/html/2509.11090) | CARLA 0.9.11, Town04-Opt, 40초 | 87.5% | 3.5% | 미보고 | 미보고 | 미보고 | 미보고 |
+| [Dino-Diffusion DDP-seg](https://arxiv.org/html/2510.20335) | Town04, Same/Mild/Large | 100% | 0% | 0.28~0.30m | 0.87~1.02° | 21.24~21.47s | 0.11~0.12s |
+| 이 저장소 최종 Model 5 | CARLA 0.9.15, Town05, 고정 96/384회 | **평가 대기** | **평가 대기** | — | — | — | — |
+
+위 논문 수치는 원 논문의 보고값이며 서로도 실험 환경이 완전히 같지 않습니다. 이 저장소 행은 자동 평가가 끝난 후에만 실제값으로 변경합니다.
 
 ## 체크포인트
 
@@ -225,6 +277,30 @@ powershell.exe -ExecutionPolicy Bypass -File .\start_model4.ps1
 .\start_latest.ps1 --no-load-world --hybrid-path-time-ms 15000
 ```
 
+## 고정 폐루프 벤치마크
+
+논문식 16개 슬롯 × 6개 초기 자세는 별도 비대화형 실행기로 평가합니다. 로컬 경로를 자동 탐색하며, 기본 위치가 아닌 경우에만 환경 변수를 지정합니다.
+
+```powershell
+$env:CARLA_ROOT = 'D:\CARLA_0.9.15'
+$env:CARLA_PYTHON_EXE = 'D:\CARLA_0.9.15\.python370\python.exe'
+$env:CVT_WORKER_PYTHON = 'D:\venvs\cvt311\Scripts\python.exe'
+
+powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
+  --manifest-only
+```
+
+Model 5의 96개 `ClearNoon` 평가:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
+  -StartCarla -WeatherSet core -Repeats 1
+```
+
+`--weather-set ood`는 Dino-Diffusion 논문과 같은 `Same/Mild/Large` 날씨값에서 288개 에피소드를 실행합니다. 최종 체크포인트 안정성 확인은 `--repeats 4 --weather-set core`로 384개 에피소드를 실행합니다. GPU 메모리를 많이 사용하는 학습과 동시에 실행하지 마십시오.
+
+각 에피소드의 목표 슬롯, 초기 자세, seed, 충돌, timeout, 최종 오차와 시간은 `benchmark_episodes.csv`에 저장되고 `benchmark_summary.json`이 자동 생성됩니다.
+
 ## 조작
 
 Pygame 추론 창:
@@ -265,10 +341,17 @@ Top-down 창 우클릭:
 - `args.json`
 - `inference_log.csv`
 - `autopark_control_log.csv`
+- `parking_benchmark_episodes.csv`
 - `snapshots/*.png`
 - CVT 워커 stdout/stderr 로그
 
-추론 로그에는 현재 모델, 날씨, CVT 검출 수, LiDAR 프레임·객체/셀 수·분류별 점 수·차단 슬롯 수와 제어 상태가 기록됩니다.
+추론 로그에는 현재 모델, 날씨, CVT 검출 수, LiDAR 프레임·객체/셀 수·분류별 점 수·차단 슬롯 수와 제어 상태가 기록됩니다. `parking_benchmark_episodes.csv`에는 선택한 목표 좌표, 최종 오차, 충돌, timeout, AIT와 planner 시간이 에피소드별로 기록됩니다.
+
+벤치마크 실행 결과를 다시 집계하려면:
+
+```powershell
+python scripts\summarize_parking_benchmark.py run-logs --format markdown
+```
 
 ## 테스트
 
@@ -293,12 +376,13 @@ CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
   -m tests.test_cvt_three_class_schema
 ```
 
-2026-07-21 기준 회귀 테스트 51개와 3클래스 forward/backward·구형 체크포인트 전환 smoke test가 통과했습니다.
+2026-07-21 기준 CARLA 경로가 설정된 Python 3.7에서 자동 테스트 **61개**가 통과했습니다.
 
 ## 문서
 
 - [전체 추론·LiDAR·경로 생성·추종 구조](docs/CVT_HYBRID_ASTAR_ROLLING_BEV_AUTOPARK_ARCHITECTURE_KR.md)
 - [CVT 후처리 및 CARLA Ego 차량 통합 명세](docs/CVT_INFERENCE_POSTPROCESS_EGO_VEHICLE_SPEC_KR.md)
+- [CARLA 폐루프 주차 성능 평가·논문 지표·현재 결과](docs/PARKING_BENCHMARK_KR.md)
 
 ## 데이터와 보안
 
