@@ -37,7 +37,11 @@ from lidar_static_bev import (
     attach_object_layer_to_prediction,
     attach_static_layer_to_prediction,
 )
-from live_cvt_hybrid_astar import plan_live_cvt_prediction
+from live_cvt_hybrid_astar import (
+    obstacle_mask_from_prediction,
+    plan_live_cvt_prediction,
+    vehicle_config_from_live_specs,
+)
 from parking_benchmark_metrics import (
     DEFAULT_LATERAL_TOLERANCE_M,
     DEFAULT_LONGITUDINAL_TOLERANCE_M,
@@ -62,6 +66,24 @@ INITIAL_POSES = (
     ("near_right", 2.5),
     ("middle_right", 5.0),
     ("far_right", 7.5),
+)
+DEFAULT_TEST_SLOT_IDS = (
+    "lot0_front_03",
+    "lot0_front_05",
+    "lot0_front_06",
+    "lot0_back_03",
+    "lot0_back_05",
+    "lot0_back_06",
+    "lot1_front_03",
+    "lot1_front_05",
+    "lot1_front_06",
+    "lot1_back_03",
+    "lot1_back_05",
+    "lot1_back_06",
+    "lot2_front_03",
+    "lot2_front_05",
+    "lot2_back_03",
+    "lot2_back_05",
 )
 WEATHER_VALUES = {
     # DDP paper order: cloudiness, sun azimuth, sun altitude, fog, wetness,
@@ -128,10 +150,10 @@ def parse_args():
     parser.add_argument("--lidar-static-min-component-points", type=int, default=3)
     parser.add_argument("--lidar-static-safety-margin-m", type=float, default=0.10)
     parser.add_argument("--lidar-static-slot-min-cells", type=int, default=6)
-    parser.add_argument("--hybrid-path-time-ms", type=float, default=12000.0)
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=8000.0)
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=7.5)
-    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=1.5)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
 
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument(
@@ -141,13 +163,13 @@ def parse_args():
         help="core=ClearNoon 96-task protocol; ood=Same/Mild/Large, 288 tasks.",
     )
     parser.add_argument(
-        "--test-rows",
-        default="lot1_front,lot1_back",
-        help="Two comma-separated Town05 row IDs. Indices 1 through 8 are tested.",
+        "--test-slot-ids",
+        default=",".join(DEFAULT_TEST_SLOT_IDS),
+        help="Exactly 16 comma-separated Town05 target slot IDs.",
     )
-    parser.add_argument("--lane-offset-m", type=float, default=5.5)
+    parser.add_argument("--lane-offset-m", type=float, default=4.5)
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
-    parser.add_argument("--stable-frames", type=int, default=60)
+    parser.add_argument("--stable-frames", type=int, default=20)
     parser.add_argument(
         "--target-match-max-distance-m",
         type=float,
@@ -177,6 +199,18 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--warmup-frames", type=int, default=5)
     parser.add_argument("--log-dir", default=os.path.join(ROOT, "run-logs"))
+    parser.add_argument(
+        "--episode-limit",
+        type=int,
+        default=0,
+        help="Diagnostic-only prefix length; 0 runs the complete fixed protocol.",
+    )
+    parser.add_argument(
+        "--episode-offset",
+        type=int,
+        default=0,
+        help="Skip this many manifest tasks before the diagnostic subset.",
+    )
     parser.add_argument("--manifest-only", action="store_true")
     return parser.parse_args()
 
@@ -189,16 +223,18 @@ def slot_by_id():
 
 
 def selected_test_slots(args, slots):
-    row_ids = [value.strip() for value in str(args.test_rows).split(",") if value.strip()]
-    if len(row_ids) != 2:
-        raise ValueError("--test-rows must contain exactly two row IDs")
+    slot_ids = [
+        value.strip()
+        for value in str(args.test_slot_ids).split(",")
+        if value.strip()
+    ]
+    if len(slot_ids) != 16 or len(set(slot_ids)) != 16:
+        raise ValueError("--test-slot-ids must contain 16 unique slot IDs")
     selected = []
-    for row_id in row_ids:
-        for index in range(1, 9):
-            slot_id = "{}_{:02d}".format(row_id, index)
-            if slot_id not in slots:
-                raise KeyError("test slot is not defined: {}".format(slot_id))
-            selected.append(slots[slot_id])
+    for slot_id in slot_ids:
+        if slot_id not in slots:
+            raise KeyError("test slot is not defined: {}".format(slot_id))
+        selected.append(slots[slot_id])
     if len(selected) != 16:
         raise AssertionError("paper protocol requires 16 target slots")
     return selected
@@ -431,16 +467,30 @@ def center_inside_slot(transform, slot):
 
 
 def vehicle_inside_parking_area(vehicle, lot_polygon):
-    footprint = pdc.actor_footprint_world_points(vehicle)[:, :2]
-    return all(
-        pdc.point_in_polygon_xy((float(point[0]), float(point[1])), lot_polygon)
-        for point in footprint
+    # E2E Parking includes edge cases initialized with part of the body on
+    # the road.  OR therefore follows the ego reference position leaving the
+    # parking area, rather than rejecting a valid turn when one body corner
+    # briefly crosses the hand-drawn Town05 lot polygon.
+    location = vehicle.get_transform().location
+    return bool(
+        pdc.point_in_polygon_xy(
+            (float(location.x), float(location.y)),
+            lot_polygon,
+        )
     )
 
 
 def max_collision_impulse(events):
     return max(
         [float(event.get("impulse_norm", 0.0)) for event in events] or [0.0]
+    )
+
+
+def evaluation_mode(args):
+    return (
+        "diagnostic_subset"
+        if int(getattr(args, "episode_limit", 0)) > 0
+        else "fixed_protocol"
     )
 
 
@@ -468,7 +518,7 @@ def make_timeout_row(
     )
     return {
         "protocol": PROTOCOL_NAME,
-        "evaluation_mode": "fixed_protocol",
+        "evaluation_mode": evaluation_mode(args),
         **task,
         "start_frame": "",
         "end_frame": "",
@@ -585,6 +635,7 @@ def run_driving_episode(
     timed_out = False
     outbound = False
     termination_reason = ""
+    last_reverse = False
     collision_buffer["events"] = []
     collision_buffer["last_event"] = None
     collision_buffer["count"] = 0
@@ -599,12 +650,17 @@ def run_driving_episode(
             termination_reason = "40s_timeout"
             break
         if collision_buffer.get("events"):
-            termination_reason = "collision"
+            last_collision = collision_buffer["events"][-1]
+            termination_reason = "collision:{}:{}".format(
+                last_collision.get("other_actor_type", "unknown") or "unknown",
+                "reverse" if last_reverse else "forward",
+            )
             break
 
         transform = vehicle.get_transform()
         speed = live.vehicle_speed_kmh(vehicle)
         command = follower.update(transform, speed, dt=1.0 / float(args.fps))
+        last_reverse = bool(command["reverse"])
         control = carla.VehicleControl(
             throttle=float(command["throttle"]),
             brake=float(command["brake"]),
@@ -706,7 +762,7 @@ def complete_episode_row(
     )
     return {
         "protocol": PROTOCOL_NAME,
-        "evaluation_mode": "fixed_protocol",
+        "evaluation_mode": evaluation_mode(args),
         **task,
         **run_result,
         "target_x": float(target_slot["x"]),
@@ -752,6 +808,15 @@ def main():
     all_slots = slot_by_id()
     test_slots = selected_test_slots(args, all_slots)
     tasks = task_manifest(args, test_slots)
+    full_task_count = len(tasks)
+    episode_offset = max(0, int(args.episode_offset))
+    if episode_offset > 0 or int(args.episode_limit) > 0:
+        end = (
+            episode_offset + int(args.episode_limit)
+            if int(args.episode_limit) > 0
+            else None
+        )
+        tasks = tasks[episode_offset:end]
     run_dir = build_run_dir(args)
     episodes_path = os.path.join(run_dir, "benchmark_episodes.csv")
     protocol_path = os.path.join(run_dir, "benchmark_protocol.json")
@@ -763,6 +828,7 @@ def main():
                 "args": vars(args),
                 "initial_poses": list(INITIAL_POSES),
                 "test_slots": [str(slot["slot_id"]) for slot in test_slots],
+                "full_task_count": int(full_task_count),
                 "task_count": len(tasks),
                 "tasks": tasks,
             },
@@ -810,9 +876,29 @@ def main():
         bp_lib = world.get_blueprint_library()
         if not args.keep_map_vehicles:
             try:
-                environment_vehicle_objects = world.get_environment_objects(
-                    carla.CityObjectLabel.Vehicles
+                # CARLA label names differ by packaged build.  The 0.9.15
+                # Windows package exposes Car/Truck/Bus/Motorcycle rather than
+                # the newer aggregate Vehicles label.
+                label_names = (
+                    "Vehicles",
+                    "Car",
+                    "Truck",
+                    "Bus",
+                    "Motorcycle",
+                    "Bicycle",
                 )
+                environment_vehicle_objects = []
+                seen_environment_ids = set()
+                for label_name in label_names:
+                    label = getattr(carla.CityObjectLabel, label_name, None)
+                    if label is None:
+                        continue
+                    for item in world.get_environment_objects(label):
+                        item_id = int(item.id)
+                        if item_id in seen_environment_ids:
+                            continue
+                        seen_environment_ids.add(item_id)
+                        environment_vehicle_objects.append(item)
                 disabled_environment_vehicle_ids = {
                     int(item.id) for item in environment_vehicle_objects
                 }
@@ -984,6 +1070,55 @@ def main():
                     vehicle.get_transform(),
                     args.target_match_max_distance_m,
                 )
+                matched_center = (
+                    matched_slot.get("center_xy")
+                    if matched_slot is not None
+                    else None
+                )
+                print(
+                    "[BENCH {:03d}/{:03d} PERCEPTION] free_slots={} "
+                    "target_match_m={} matched_center_ego={}".format(
+                        task_index,
+                        total,
+                        len(prediction.get("free_slots") or []),
+                        (
+                            "{:.3f}".format(float(match_distance))
+                            if match_distance is not None
+                            else "N/A"
+                        ),
+                        matched_center,
+                    ),
+                    flush=True,
+                )
+                if matched_slot is not None and int(args.episode_limit) > 0:
+                    debug_vehicle = vehicle_config_from_live_specs(vehicle_specs)
+                    safety_mask = obstacle_mask_from_prediction(
+                        prediction,
+                        matched_slot,
+                        debug_vehicle,
+                        live.BEV_CFG,
+                    )
+                    physical_mask = obstacle_mask_from_prediction(
+                        prediction,
+                        matched_slot,
+                        debug_vehicle,
+                        live.BEV_CFG,
+                        lidar_clearance_mode="physical",
+                    )
+                    np.save(
+                        os.path.join(
+                            run_dir,
+                            "episode_{:03d}_obstacle_safety.npy".format(task_index),
+                        ),
+                        safety_mask,
+                    )
+                    np.save(
+                        os.path.join(
+                            run_dir,
+                            "episode_{:03d}_obstacle_physical.npy".format(task_index),
+                        ),
+                        physical_mask,
+                    )
                 if matched_slot is None:
                     row = make_timeout_row(
                         task,

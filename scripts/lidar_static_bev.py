@@ -787,12 +787,11 @@ def attach_object_layer_to_prediction(
     slot_min_cells=6,
     slot_border_margin_m=0.15,
 ):
-    """Attach all-object display masks and non-vehicle planning masks.
+    """Attach display masks and planning masks for synchronized LiDAR.
 
-    Vehicle returns stay in the all-object/category masks so the UI can draw
-    them, but only static, pedestrian and dynamic LiDAR returns may block a
-    slot or enter the Hybrid A* obstacle mask. CVT remains the single source
-    of vehicle collision geometry.
+    Slot occupancy remains protected from sparse vehicle-label noise. Hybrid
+    A* separately fuses vehicle-labelled surface cells with filled CVT vehicle
+    polygons after clearing the selected free-slot interior.
     """
     occupancy = np.asarray(layer["occupancy"], dtype=np.uint8)
     filtered = np.asarray(
@@ -851,7 +850,7 @@ def attach_object_layer_to_prediction(
         "nonvehicle_safety_cell_count": int(
             layer.get("nonvehicle_safety_cell_count", 0)
         ),
-        "lidar_vehicle_collision_enabled": False,
+        "lidar_vehicle_collision_enabled": True,
         "safety_margin_m": float(layer.get("safety_margin_m", 0.0)),
         "blocked_slot_count": 0,
         "semantic_tag_counts": dict(

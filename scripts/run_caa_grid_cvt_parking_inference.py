@@ -230,10 +230,10 @@ def parse_args():
         default=6,
     )
     parser.add_argument("--no-hybrid-path", action="store_true")
-    parser.add_argument("--hybrid-path-time-ms", type=float, default=12000.0)
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=8000.0)
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=5.0)
-    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=1.5)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
     parser.add_argument(
         "--benchmark-evaluation-mode",
         choices=("interactive", "fixed_protocol"),

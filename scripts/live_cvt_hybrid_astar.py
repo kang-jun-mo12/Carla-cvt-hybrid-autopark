@@ -63,9 +63,10 @@ def vehicle_config_from_live_specs(specs=None):
         cfg.reverse_speed_limit_kmh = float(
             specs.get("reverse_speed_limit_kmh", cfg.reverse_speed_limit_kmh)
         )
-    # Live CVT polygons and LiDAR cells already describe occupied geometry.
-    # Use the real body envelope without another artificial body expansion.
-    cfg.safety_margin = 0.0
+    # Reserve a small controller-tracking envelope around the real body.
+    # Collision-free paths with essentially zero raster clearance can still
+    # touch a parked car once closed-loop tracking error is introduced.
+    cfg.safety_margin = 0.18
     cfg.collision_circles = 9
     # A 10 cm cell used to be treated as a full half-diagonal disc (7.1 cm)
     # even after LiDAR dilation.  Keep only half of that raster uncertainty in
@@ -159,10 +160,8 @@ def obstacle_mask_from_prediction(
             _fill_polygon(obstacle, polygon, bev_cfg, 1)
 
     # Non-vehicle structure detected by synchronized semantic LiDAR is a
-    # separate hard-obstacle layer. Vehicle LiDAR returns are display-only:
-    # CVT segmentation/polygons above are the sole vehicle collision source.
-    # Merge LiDAR only after target-slot cleanup so a person or prop inside
-    # that slot can never be erased by the cleanup above.
+    # separate hard-obstacle layer. Merge LiDAR only after target-slot cleanup
+    # so a person or prop inside that slot can never be erased.
     if str(lidar_clearance_mode) == "physical":
         lidar_obstacles = prediction.get(
             "lidar_nonvehicle_filtered_obstacle_mask"
@@ -193,6 +192,49 @@ def obstacle_mask_from_prediction(
             obstacle,
             np.asarray(lidar_obstacles > 0, dtype=np.uint8),
         )
+
+    # CVT polygons provide filled vehicle geometry, while semantic LiDAR
+    # contributes the measured body surface that CVT can shift or truncate.
+    # Clear only vehicle-labelled returns inside the selected free slot so
+    # adjacent-car edge bleed cannot make the exact goal impossible.
+    category_labels = prediction.get("lidar_object_category_labels")
+    if category_labels is not None:
+        category_labels = np.asarray(category_labels, dtype=np.uint8)
+        if category_labels.ndim == 3:
+            category_labels = category_labels[0]
+        if category_labels.shape != (BEV_SIZE, BEV_SIZE):
+            category_labels = np.asarray(
+                Image.fromarray(category_labels, mode="L").resize(
+                    (BEV_SIZE, BEV_SIZE),
+                    Image.NEAREST,
+                ),
+                dtype=np.uint8,
+            )
+        vehicle_lidar = np.asarray(category_labels == 2, dtype=np.uint8)
+        if str(lidar_clearance_mode) == "physical":
+            filtered = prediction.get("lidar_object_filtered_mask")
+            if filtered is not None:
+                filtered = np.asarray(filtered, dtype=np.uint8)
+                if filtered.ndim == 3:
+                    filtered = filtered[0]
+                if filtered.shape != (BEV_SIZE, BEV_SIZE):
+                    filtered = np.asarray(
+                        Image.fromarray(filtered, mode="L").resize(
+                            (BEV_SIZE, BEV_SIZE),
+                            Image.NEAREST,
+                        ),
+                        dtype=np.uint8,
+                    )
+                vehicle_lidar &= np.asarray(filtered > 0, dtype=np.uint8)
+        elif np.any(vehicle_lidar):
+            vehicle_lidar = cv2.dilate(
+                vehicle_lidar,
+                np.ones((3, 3), dtype=np.uint8),
+                iterations=1,
+            )
+        if len(target_polygon) >= 3 and not bool(target.get("occupied", False)):
+            _fill_polygon(vehicle_lidar, target_polygon, bev_cfg, 0)
+        obstacle = np.maximum(obstacle, vehicle_lidar)
 
     rows = np.linspace(float(bev_cfg["x_max"]), float(bev_cfg["x_min"]), BEV_SIZE, endpoint=False)
     cols = np.linspace(float(bev_cfg["y_min"]), float(bev_cfg["y_max"]), BEV_SIZE, endpoint=False)
@@ -370,8 +412,11 @@ def _wide_detour_planner_config(time_budget_s, terminal_dock_enabled=True):
         max_time_s=max(0.05, float(time_budget_s)),
         max_expansions=300000,
         terminal_dock_enabled=bool(terminal_dock_enabled),
-        terminal_dock_distances_m=(2.40, 2.00, 1.60, 1.20, 0.90, 0.70),
+        terminal_candidate_total_time_multiplier=1.0,
+        terminal_dock_distances_m=(2.40, 1.20),
         terminal_dock_min_length_m=MIN_REVERSE_PARK_TERMINAL_M,
+        terminal_first_candidate_fraction=0.85,
+        terminal_candidate_min_time_s=0.45,
     )
 
 
@@ -426,8 +471,10 @@ def _guided_quality_planner_config(time_budget_s):
         max_time_s=budget,
         max_expansions=260000,
         terminal_dock_enabled=True,
-        terminal_dock_distances_m=(2.40, 2.00, 1.60, 1.20, 0.90, 0.70),
+        terminal_dock_distances_m=(2.40, 1.20),
         terminal_dock_min_length_m=MIN_REVERSE_PARK_TERMINAL_M,
+        terminal_first_candidate_fraction=0.85,
+        terminal_candidate_min_time_s=0.45,
     )
 
 
@@ -459,6 +506,16 @@ def plan_live_cvt_prediction(
 
     bev_cfg = dict(DEFAULT_BEV_CFG if bev_cfg is None else bev_cfg)
     vehicle = vehicle_config_from_live_specs(vehicle_specs)
+    approach_side = (
+        "right"
+        if float(center[1]) < float(vehicle.bbox_center_y)
+        else "left"
+    )
+    # CARLA's closed-loop steering response is measurably asymmetric in the
+    # reverse arc. Keep the smaller envelope on left approaches so Hybrid A*
+    # does not choose an outbound detour, and reserve the empirically required
+    # extra clearance on right approaches where the controller cuts inward.
+    vehicle.safety_margin = 0.25 if approach_side == "right" else 0.18
     obstacle = obstacle_mask_from_prediction(prediction, target, vehicle, bev_cfg)
     physical_obstacle = obstacle_mask_from_prediction(
         prediction,
@@ -480,6 +537,12 @@ def plan_live_cvt_prediction(
     )
 
     started = time.perf_counter()
+    total_budget_s = max(0.50, float(max_time_s))
+    hard_deadline = started + total_budget_s
+
+    def remaining_budget_s():
+        return max(0.0, hard_deadline - time.perf_counter())
+
     planning_candidates = []
     for yaw in yaw_candidates:
         for candidate_center in _goal_center_candidates(center, yaw, vehicle):
@@ -511,18 +574,27 @@ def plan_live_cvt_prediction(
     for candidate_index, (_, yaw, candidate_center, goal_offset) in enumerate(ordered_candidates):
         if candidate_index >= len(primary_candidates) and successes:
             break
-        remaining = float(max_time_s) - (time.perf_counter() - started)
+        remaining = remaining_budget_s()
         if remaining <= 0.05:
             break
-        group_end = len(primary_candidates) if candidate_index < len(primary_candidates) else len(ordered_candidates)
-        candidates_left = max(1, group_end - candidate_index)
-        candidate_budget = min(6.0, max(0.35, remaining / float(candidates_left)))
+        # Give the smooth high-resolution profile one short chance on simple
+        # scenes, then preserve most of the wall-clock budget for the much
+        # faster obstacle-detour search.  Difficult live scenes used to spend
+        # five seconds here before the feasible search even started.
+        candidate_budget = min(
+            remaining,
+            1.25,
+            max(0.65, 0.16 * total_budget_s),
+        )
         config = PlannerConfig(
             max_time_s=candidate_budget,
             max_expansions=120000,
             analytic_refine_expansions=max(240, min(3000, int(round(450.0 * candidate_budget)))),
-            terminal_dock_distances_m=(2.40, 2.00, 1.60, 1.20, 0.90, 0.70),
+            terminal_candidate_total_time_multiplier=1.0,
+            terminal_dock_distances_m=(2.40, 1.20),
             terminal_dock_min_length_m=MIN_REVERSE_PARK_TERMINAL_M,
+            terminal_first_candidate_fraction=0.85,
+            terminal_candidate_min_time_s=0.45,
         )
         planner = HybridAStarPlanner(vehicle, config, obstacle)
         goal = vehicle.center_to_rear(float(candidate_center[0]), float(candidate_center[1]), float(yaw))
@@ -542,10 +614,14 @@ def plan_live_cvt_prediction(
             # search.  This is the case that previously reported no route
             # even when a longer path around a vehicle or LiDAR obstacle
             # existed.
-            detour_remaining = float(max_time_s) - (time.perf_counter() - started)
+            detour_remaining = remaining_budget_s()
             if candidate_index == 0 and detour_remaining > 0.10:
-                config = _wide_detour_planner_config(
+                detour_budget = min(
                     detour_remaining,
+                    max(2.50, 0.50 * total_budget_s),
+                )
+                config = _wide_detour_planner_config(
+                    detour_budget,
                     terminal_dock_enabled=True,
                 )
                 planner = HybridAStarPlanner(vehicle, config, obstacle)
@@ -558,9 +634,12 @@ def plan_live_cvt_prediction(
                     # and raster-cell coverage remain active.  Terminal
                     # staging and straight reverse docking still use the
                     # original conservative obstacle mask.
+                    recovery_remaining = remaining_budget_s()
+                    if recovery_remaining <= 0.10:
+                        continue
                     recovery_budget = min(
-                        7.0,
-                        max(3.0, 0.45 * float(max_time_s)),
+                        recovery_remaining,
+                        max(0.75, 0.25 * total_budget_s),
                     )
                     config = _physical_clearance_detour_config(
                         recovery_budget,
@@ -603,72 +682,89 @@ def plan_live_cvt_prediction(
                 # and explicitly minimize gear changes, steering variation,
                 # steering effort and obstacle proximity.
                 topology_result = result
-                if search_profile == "physical_clearance_detour":
-                    refinement_budget = min(
-                        7.0,
-                        max(4.0, 0.45 * float(max_time_s)),
+                refinement_remaining = remaining_budget_s()
+                if total_budget_s < 10.0:
+                    failures.append(
+                        "quality refinement omitted in latency-bounded live mode; "
+                        "retaining validated topology"
+                    )
+                elif refinement_remaining <= 0.10:
+                    failures.append(
+                        "quality refinement skipped: global planning deadline"
                     )
                 else:
-                    refinement_budget = min(
-                        9.0,
-                        max(5.0, 0.67 * float(max_time_s)),
-                    )
-                refinement_config = _guided_quality_planner_config(refinement_budget)
-                refinement_obstacle = obstacle
-                terminal_obstacle = None
-                if search_profile == "physical_clearance_detour":
-                    refinement_obstacle = physical_obstacle
-                    terminal_obstacle = physical_obstacle
-                    refinement_config.heuristic_inflation = 0.0
-                    refinement_config.proximity_distance = 0.55
-                    refinement_config.proximity_cost = 0.40
-                refinement_planner = HybridAStarPlanner(
-                    vehicle,
-                    refinement_config,
-                    refinement_obstacle,
-                    guide_states=topology_result.states,
-                    guide_weight=4.0,
-                    guide_free_radius_m=0.80,
-                    terminal_obstacle_mask=terminal_obstacle,
-                )
-                refined_result = refinement_planner.plan_with_terminal_dock(
-                    start,
-                    goal,
-                    start_direction=start_direction,
-                )
-                if refined_result.success:
-                    topology_score, _ = _candidate_quality(
-                        topology_result,
-                        np.asarray(topology_result.states, dtype=np.float64),
-                        vehicle,
-                        goal_offset,
-                    )
-                    refined_score, _ = _candidate_quality(
-                        refined_result,
-                        np.asarray(refined_result.states, dtype=np.float64),
-                        vehicle,
-                        goal_offset,
-                    )
-                    if (
-                        search_profile == "physical_clearance_detour"
-                        or refined_score <= topology_score + 1e-6
-                    ):
-                        result = refined_result
-                        config = refinement_config
-                        search_profile = (
-                            "physical_clearance_detour_refined"
-                            if search_profile == "physical_clearance_detour"
-                            else "wide_detour_quality_refined"
+                    if search_profile == "physical_clearance_detour":
+                        refinement_budget = min(
+                            refinement_remaining,
+                            max(1.25, 0.30 * total_budget_s),
                         )
                     else:
-                        failures.append(
-                            "wide detour quality refinement did not improve the topology path "
-                            "({:.2f} >= {:.2f})".format(refined_score, topology_score)
+                        refinement_budget = min(
+                            refinement_remaining,
+                            max(1.50, 0.40 * total_budget_s),
                         )
-                        continue
-                else:
-                    failures.append("wide detour quality refinement: {}".format(refined_result.message))
-                    continue
+                    refinement_config = _guided_quality_planner_config(refinement_budget)
+                    refinement_config.terminal_candidate_total_time_multiplier = 1.0
+                    refinement_obstacle = obstacle
+                    terminal_obstacle = None
+                    if search_profile == "physical_clearance_detour":
+                        refinement_obstacle = physical_obstacle
+                        terminal_obstacle = physical_obstacle
+                        refinement_config.heuristic_inflation = 0.0
+                        refinement_config.proximity_distance = 0.55
+                        refinement_config.proximity_cost = 0.40
+                    refinement_planner = HybridAStarPlanner(
+                        vehicle,
+                        refinement_config,
+                        refinement_obstacle,
+                        guide_states=topology_result.states,
+                        guide_weight=4.0,
+                        guide_free_radius_m=0.80,
+                        terminal_obstacle_mask=terminal_obstacle,
+                    )
+                    refined_result = refinement_planner.plan_with_terminal_dock(
+                        start,
+                        goal,
+                        start_direction=start_direction,
+                    )
+                    if refined_result.success:
+                        topology_score, _ = _candidate_quality(
+                            topology_result,
+                            np.asarray(topology_result.states, dtype=np.float64),
+                            vehicle,
+                            goal_offset,
+                        )
+                        refined_score, _ = _candidate_quality(
+                            refined_result,
+                            np.asarray(refined_result.states, dtype=np.float64),
+                            vehicle,
+                            goal_offset,
+                        )
+                        if (
+                            search_profile == "physical_clearance_detour"
+                            or refined_score <= topology_score + 1e-6
+                        ):
+                            result = refined_result
+                            config = refinement_config
+                            search_profile = (
+                                "physical_clearance_detour_refined"
+                                if search_profile == "physical_clearance_detour"
+                                else "wide_detour_quality_refined"
+                            )
+                        else:
+                            failures.append(
+                                "wide detour quality refinement did not improve the topology path "
+                                "({:.2f} >= {:.2f}); retaining validated topology".format(
+                                    refined_score,
+                                    topology_score,
+                                )
+                            )
+                    else:
+                        failures.append(
+                            "wide detour quality refinement: {}; retaining validated topology".format(
+                                refined_result.message
+                            )
+                        )
             else:
                 continue
 
@@ -731,6 +827,8 @@ def plan_live_cvt_prediction(
             "final_reverse_length_m": float(result.terminal_dock.get("distance_m", 0.0)),
             "terminal_dock": dict(result.terminal_dock),
             "min_clearance_m": float(result.min_clearance_m),
+            "tracking_safety_margin_m": float(vehicle.safety_margin),
+            "approach_side": approach_side,
             "min_turning_radius_m": float(vehicle.min_turning_radius),
             "vehicle_specs": dict(vehicle_specs or {}),
             "final_vehicle_corners": final_corners,
@@ -741,6 +839,7 @@ def plan_live_cvt_prediction(
             "planner_expansions": int(result.expansions),
             "analytic_expansions": int(result.analytic_expansions),
             "elapsed_s": float(time.perf_counter() - started),
+            "planning_budget_s": float(total_budget_s),
         }
         successes.append((float(quality_score), payload))
 
@@ -757,7 +856,7 @@ def plan_live_cvt_prediction(
     # slot.  This deliberately relaxes only the perfectly straight docking
     # shape.  It still requires the selected reverse-only yaw and a continuous
     # final reverse segment, in addition to hard collision checking.
-    fallback_deadline = time.perf_counter() + min(2.0, max(0.6, 0.35 * float(max_time_s)))
+    fallback_deadline = hard_deadline
     for _, yaw, candidate_center, goal_offset in planning_candidates[:6]:
         remaining = fallback_deadline - time.perf_counter()
         if remaining <= 0.05:
@@ -776,8 +875,17 @@ def plan_live_cvt_prediction(
         # The direct fallback also uses its weighted result only as a topology
         # seed.  Never hand a coarse feasibility path to the controller.
         topology_result = result
+        refinement_remaining = remaining_budget_s()
+        if refinement_remaining <= 0.10:
+            failures.append(
+                "direct fallback quality refinement skipped: global planning deadline"
+            )
+            break
         refinement_config = _guided_quality_planner_config(
-            min(7.0, max(4.0, 0.50 * float(max_time_s)))
+            min(
+                refinement_remaining,
+                max(1.50, 0.40 * total_budget_s),
+            )
         )
         refinement_config.terminal_dock_enabled = False
         refinement_planner = HybridAStarPlanner(
@@ -869,6 +977,8 @@ def plan_live_cvt_prediction(
             "final_reverse_length_m": float(trailing_reverse_m),
             "terminal_dock": fallback_info,
             "min_clearance_m": float(result.min_clearance_m),
+            "tracking_safety_margin_m": float(vehicle.safety_margin),
+            "approach_side": approach_side,
             "min_turning_radius_m": float(vehicle.min_turning_radius),
             "vehicle_specs": dict(vehicle_specs or {}),
             "final_vehicle_corners": final_corners,
@@ -879,7 +989,14 @@ def plan_live_cvt_prediction(
             "planner_expansions": int(result.expansions),
             "analytic_expansions": int(result.analytic_expansions),
             "elapsed_s": float(time.perf_counter() - started),
+            "planning_budget_s": float(total_budget_s),
         }
 
     detail = " | ".join(failures[-3:]) if failures else "planning time limit"
-    return _failed("reverse-only precise terminal docking failed: {}".format(detail), target)
+    failed = _failed(
+        "reverse-only precise terminal docking failed: {}".format(detail),
+        target,
+    )
+    failed["elapsed_s"] = float(time.perf_counter() - started)
+    failed["planning_budget_s"] = float(total_budget_s)
+    return failed

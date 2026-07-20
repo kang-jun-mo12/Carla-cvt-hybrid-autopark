@@ -11,7 +11,7 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 - Model 5 전체 날씨 통합 체크포인트 지원
 - 128채널 CARLA semantic LiDAR 동기화
 - 정적 구조물·차량·보행자·동적 객체를 구분한 LiDAR BEV 표시
-- LiDAR 비차량 장애물과 CVT 차량 표현을 결합한 경로 계획
+- CVT 차량 폴리곤과 LiDAR 실측 차량 표면·비차량 장애물을 결합한 경로 계획
 - LiDAR 점유에 따른 빈 슬롯 재판정
 - BEV의 초록색 빈 슬롯을 클릭해 목표 선택
 - Tesla Model 3 물리 제원 기반 Hybrid A* 경로 생성
@@ -80,7 +80,7 @@ flowchart LR
     K --> L["CARLA VehicleControl"]
 ```
 
-CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경망 입력이 아니라 CVT 후처리 결과와 결합되는 별도 안전·점유 계층이며, 보행자와 정적·동적 비차량 장애물을 경로 계획에 반영합니다.
+CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경망 입력이 아니라 CVT 후처리 결과와 결합되는 별도 안전·점유 계층이며, CVT 차량 폴리곤의 경계를 실측 표면으로 보강하고 보행자와 정적·동적 비차량 장애물을 경로 계획에 반영합니다.
 
 ## Model 5 상세
 
@@ -113,7 +113,7 @@ Polygon head의 15개 채널은 objectness 1개, class 2개, 네 꼭짓점 offse
 | 데이터 구성 | 전체 날씨 통합 manifest + 날씨 균형 검증 split |
 | Batch size | 6 |
 | 목표 epoch | 40 |
-| 현재 best epoch | 21 |
+| 현재 best epoch | 22 |
 | Optimizer | AdamW |
 | Learning rate | start `1.5e-4`, max `3.0e-4`, final `1.5e-5` |
 | Scheduler | OneCycle, warm-up 비율 `0.1` |
@@ -132,7 +132,7 @@ Stage 3의 `val_loss`는 segmentation focal+dice, center heatmap, objectness, cl
 | 2 | 3-block ResNet polygon decoder, Stage 2 | 3,519 / 885 | 19 | 0.134236 |
 | 3 | Polygon GIoU·visibility를 포함한 Stage 3 | 3,519 / 885 | 40 | 0.117928 |
 | 4 | 확장 데이터셋 Stage 3 | 8,448 / 2,198 | 34 | 0.087127 |
-| 5 | 전체 날씨 통합·균형 검증 Stage 3 | 51,376 / 2,160 | 21 | **0.043875** |
+| 5 | 전체 날씨 통합·균형 검증 Stage 3 | 51,376 / 2,160 | 22 | **0.043491** |
 
 슬롯별 데이터셋과 활성화된 loss 항목이 다르므로 위 `val_loss`를 동일 벤치마크의 순위처럼 직접 비교하면 안 됩니다. 이 표는 모델의 발전 과정과 각 체크포인트에 저장된 최적화 상태를 보여주기 위한 것입니다.
 
@@ -142,9 +142,20 @@ Stage 3의 `val_loss`는 segmentation focal+dice, center heatmap, objectness, cl
 
 | 모델 | 프로토콜 | 에피소드 | TSR | CR | APE | AOE | APT | 상태 |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| 최종 Model 5 | 고정 16 슬롯 × 6 초기 자세 | 96회/반복 | — | — | — | — | — | **최종 체크포인트 평가 대기** |
+| 최종 Model 5 | 고정 16 슬롯 × 6 초기 자세 | 96 | **82.29%** | **3.13%** | **0.455m** | **1.006°** | **26.33s** | 1회 고정 기준선 완료 |
 
-아직 빈 칸을 추정치로 채우지 않습니다. 현재 진행 중인 Model 5 학습에서 최종 `best.pt`가 확정된 뒤 아래 자동 평가기를 실행하고, 생성된 `benchmark_episodes.csv`와 `benchmark_summary.json`을 근거로 표를 갱신합니다.
+epoch 22 `best.pt`로 2026-07-21에 실행한 고정 96회 결과입니다. 79회가 목표 슬롯 성공, 12회가 timeout, 3회가 collision, 2회가 주차영역 이탈이었습니다. TFR와 비목표 슬롯 성공·실패는 모두 0%였습니다. 성공 주행의 최대 위치 오차는 0.676m, 최대 yaw 오차는 3.985°였으며, 위치 오차는 횡·종 성분을 따로 판정하므로 유클리드 거리가 0.6m보다 클 수 있습니다.
+
+이 96회는 고정 프로토콜의 1회 기준선입니다. 논문식 최종 안정성 수치는 같은 96개 과제를 4회 반복한 384회 시험이 추가로 필요합니다. 원본 결과와 자세별 분석은 [Model 5 epoch 22 고정 96회 결과](docs/results/MODEL5_EPOCH22_CORE96_20260721.md)에 보존했습니다.
+
+### 탐색·종단 시간 최적화
+
+- 라이브 플래너의 기본 전역 탐색 제한을 12초에서 8초로 줄이고, 모든 정밀·detour·fallback 탐색이 하나의 전역 deadline을 공유하게 했습니다.
+- 라이브에서는 먼저 찾은 충돌 없는 경로를 짧은 예산에서 다시 품질 탐색하지 않습니다. 같은 `lot0_front_03/far_left` 성공 사례에서 경로 계획시간이 **8.451초 → 5.116초**, 즉 **39.5% 감소**했고 최종 위치 오차는 `0.529m → 0.527m`, yaw 오차는 `1.504° → 1.798°`로 유지됐습니다.
+- 공식 96회 중 성공한 79회의 경로 계획시간은 평균 **2.078초**, 중앙값 **1.026초**, p95 **5.097초**, 최대 **5.117초**였습니다.
+- 종단 삽입 속도는 `2.0km/h`, yaw 정렬 속도는 `1.4km/h`로 높였고 완료 판정은 위치 `0.30m`, yaw `7.5°`, 20Hz 기준 안정 상태 20 frame(1초)로 조정했습니다. 공식 성공 허용 yaw `10°`보다 엄격한 내부 기준은 유지합니다.
+
+수동 추론에서 대부분 잘 주차됐던 관찰과 공식 TSR의 차이도 확인했습니다. 일반적인 `middle_left/near_left/near_right/middle_right` 시작 자세는 **60/64회(93.75%)** 성공했지만, 가장 먼 `far_left/far_right` 자세는 **19/32회(59.38%)** 성공했습니다. 전체 실패 17건 중 8건은 8초 planner deadline, 3건은 목표 슬롯 탐지 실패, 3건은 주변 차량과의 충돌, 2건은 영역 이탈, 1건은 40초 주행 timeout이었습니다.
 
 ### 논문식 고정 시험
 
@@ -154,7 +165,7 @@ Stage 3의 `val_loss`는 segmentation focal+dice, center heatmap, objectness, cl
 - 최종 모델은 동일한 96개 과제를 4회 반복 = 384개 에피소드
 - 전진·후진 최대 속도 7.5km/h, 에피소드 제한 40초
 - 목표 슬롯 좌표계 기준 횡 오차 `≤0.6m`, 종 오차 `≤1.0m`, yaw 오차 `≤10°`
-- CARLA collision sensor, 차량 전체 footprint의 주차장 이탈, 목표/비목표 슬롯과 timeout을 상호 배타적으로 기록
+- CARLA collision sensor, 차량 중심의 주차영역 이탈, 목표/비목표 슬롯과 timeout을 상호 배타적으로 기록
 - TSR, TFR, NTSR, NTFR, CR, OR, TR, APE, AOE, APT, AIT 자동 집계
 
 96회 기본 시험:
@@ -184,7 +195,7 @@ python scripts\summarize_parking_benchmark.py `
 
 | 항목 | 결과 | 측정 범위 |
 |---|---:|---|
-| Model 5 best validation loss | **0.0438754910** | epoch 21, 2,160개 검증 샘플의 Stage 3 복합 손실 |
+| Model 5 best validation loss | **0.0434913214** | epoch 22, 2,160개 검증 샘플의 Stage 3 복합 손실 |
 | Model 5 epoch 18 live worker warm latency | median **91.7ms**, p95 **97.4ms**, mean **90.5ms** | RTX 5070 Ti 16GB, warm 32회, 전처리·forward·후처리 포함 |
 | 첫 요청 warm-up latency | 389.4ms | 같은 live 세션의 CUDA 초기화 포함 첫 요청 |
 
@@ -197,9 +208,9 @@ python scripts\summarize_parking_benchmark.py `
 | [E2E Parking Gen2B](https://arxiv.org/html/2504.10812) | CARLA 0.9.11, 384회, 7.5km/h | 85.156% | 2.865% | 0.237m | 0.335° | 22.08s | 0.079s |
 | [CAA-Policy](https://arxiv.org/html/2509.11090) | CARLA 0.9.11, Town04-Opt, 40초 | 87.5% | 3.5% | 미보고 | 미보고 | 미보고 | 미보고 |
 | [Dino-Diffusion DDP-seg](https://arxiv.org/html/2510.20335) | Town04, Same/Mild/Large | 100% | 0% | 0.28~0.30m | 0.87~1.02° | 21.24~21.47s | 0.11~0.12s |
-| 이 저장소 최종 Model 5 | CARLA 0.9.15, Town05, 고정 96/384회 | **평가 대기** | **평가 대기** | — | — | — | — |
+| 이 저장소 최종 Model 5 | CARLA 0.9.15, Town05, 고정 96회 | **82.29%** | **3.13%** | **0.455m** | **1.006°** | **26.33s** | **0.089s** |
 
-위 논문 수치는 원 논문의 보고값이며 서로도 실험 환경이 완전히 같지 않습니다. 이 저장소 행은 자동 평가가 끝난 후에만 실제값으로 변경합니다.
+위 논문 수치는 원 논문의 보고값이며 서로도 실험 환경이 완전히 같지 않습니다. 이 저장소 수치는 96회 1반복 기준선이고, CARLA 버전·맵·주차장 배치·모델 입력이 다르므로 논문 수치와 직접적인 순위 비교로 해석하지 않습니다.
 
 ## 체크포인트
 
@@ -214,9 +225,9 @@ checkpoints/<모델 디렉터리>/best.pt
 ```text
 filename  best.pt
 bytes     758035353
-sha256    C570B0921E7F55CF5D91508EBBCD91B704D2982A269CE98562A89BED0489AFDA
-epoch     21
-val_loss  0.043875491003402406
+sha256    B05B83B66CBB268011A4E704FA2FA9E79BFA85D41A47FCCB14C87F06DCBEC33A
+epoch     22
+val_loss  0.04349132139339215
 backbone  efficientnet_v2_l
 ```
 
@@ -329,8 +340,8 @@ Top-down 창 우클릭:
 |---|---:|
 | 전진 접근 | 7.5 km/h |
 | 후진 접근 | 5.0 km/h |
-| 종단 삽입 | 1.5 km/h |
-| 종단 yaw 정렬 | 1.0 km/h |
+| 종단 삽입 | 2.0 km/h |
+| 종단 yaw 정렬 | 1.4 km/h |
 
 최종 정지는 남은 경로, 위치 오차, yaw 오차와 속도 조건을 모두 만족할 때만 수행합니다.
 
@@ -376,7 +387,7 @@ CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
   -m tests.test_cvt_three_class_schema
 ```
 
-2026-07-21 기준 CARLA 경로가 설정된 Python 3.7에서 자동 테스트 **61개**가 통과했습니다.
+2026-07-21 기준 CARLA 경로가 설정된 Python 3.7에서 자동 테스트 **62개**가 통과했습니다.
 
 ## 문서
 

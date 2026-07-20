@@ -497,9 +497,10 @@ class PlannerConfig:
     terminal_dock_yaw_tolerance_deg: float = 1.0
     terminal_dock_lateral_tolerance_m: float = 0.05
     terminal_dock_steer_tolerance_deg: float = 0.10
-    # Terminal staging poses are separate planning goals.  Reserve time for
-    # every geometrically distinct distance instead of letting the first
-    # (usually 2.4 m) pose consume the entire search budget.
+    # Offline quality searches may deliberately spend extra time across
+    # geometrically distinct staging distances.  Latency-bounded live planner
+    # profiles override this to 1.0 so the advertised wall-clock budget stays
+    # a hard cap.
     terminal_candidate_total_time_multiplier: float = 1.60
     terminal_first_candidate_fraction: float = 0.38
     terminal_candidate_min_time_s: float = 0.60

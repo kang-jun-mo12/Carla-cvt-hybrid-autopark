@@ -230,10 +230,10 @@ class CameraDisplayColorTests(unittest.TestCase):
 
 
 class LiveCVTPlannerTests(unittest.TestCase):
-    def test_live_collision_envelope_uses_zero_extra_body_margin(self):
+    def test_live_collision_envelope_reserves_tracking_margin(self):
         vehicle = vehicle_config_from_live_specs(model3_specs())
 
-        self.assertAlmostEqual(vehicle.safety_margin, 0.0)
+        self.assertAlmostEqual(vehicle.safety_margin, 0.18)
         self.assertAlmostEqual(vehicle.raster_cell_margin_scale, 0.50)
 
     def test_physical_mode_erodes_one_cell_of_cvt_vehicle_uncertainty(self):
@@ -419,10 +419,15 @@ class LiveCVTPlannerTests(unittest.TestCase):
         )
         self.assertLess(observed_budgets[0], 4.0)
         self.assertGreaterEqual(observed_budgets[1], 0.60)
+        # A fast-returning first candidate may lend its unused allowance to
+        # the second candidate.  The wall-clock deadline, rather than the sum
+        # of per-call allowances, is the actual global budget invariant.
+        self.assertTrue(all(budget <= 4.0 + 1e-6 for budget in observed_budgets))
         self.assertAlmostEqual(planner.config.max_time_s, 4.0)
 
     def test_wide_detour_profile_routes_around_blocking_wall(self):
         vehicle = vehicle_config_from_live_specs(model3_specs())
+        vehicle.safety_margin = 0.0
         start = vehicle.center_to_rear(
             vehicle.bbox_center_x,
             vehicle.bbox_center_y,
@@ -454,6 +459,10 @@ class LiveCVTPlannerTests(unittest.TestCase):
 
     def test_wide_detour_is_regenerated_as_lower_cost_precise_parking_path(self):
         vehicle = vehicle_config_from_live_specs(model3_specs())
+        # This synthetic wall isolates refinement quality. Live controller
+        # tracking margin is covered separately and would intentionally close
+        # the wall's exactly fitted terminal corridor.
+        vehicle.safety_margin = 0.0
         start = vehicle.center_to_rear(
             vehicle.bbox_center_x,
             vehicle.bbox_center_y,
@@ -731,6 +740,34 @@ class HybridFollowerTests(unittest.TestCase):
         self.assertEqual(command["brake"], 0.0)
         self.assertGreater(command["throttle"], 0.0)
         self.assertIn("ALIGN", command["status"])
+
+    def test_final_yaw_completion_is_relaxed_but_stays_inside_benchmark_limit(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        final_yaw = math.radians(7.0)
+        plan = {
+            "trackable": True,
+            "states": [
+                [rear_x, 0.0, 0.0, -1, 0.0],
+                [rear_x - 0.5, 0.0, final_yaw, -1, 0.0],
+            ],
+            "target_slot": {"polygon_xy": []},
+        }
+        follower = HybridPathFollower(specs)
+        follower.start(plan, transform())
+
+        final_actor_x = rear_x - 0.5 - float(specs["rear_axle_x"])
+        command = follower.update(
+            transform(x=final_actor_x, yaw_deg=0.0),
+            speed_kmh=0.0,
+        )
+
+        self.assertTrue(follower.completed)
+        self.assertTrue(command["hand_brake"])
+        self.assertLess(
+            follower.config.final_yaw_tolerance_deg,
+            10.0,
+        )
 
     def test_nearest_path_search_does_not_jump_to_distant_self_crossing(self):
         specs = model3_specs()
@@ -1193,9 +1230,9 @@ class LidarStaticObstacleTests(unittest.TestCase):
         self.assertIn("lidar_object_obstacle_mask", prediction)
         self.assertIn("lidar_nonvehicle_object_mask", prediction)
         self.assertIn("lidar_nonvehicle_obstacle_mask", prediction)
-        self.assertFalse(summary["lidar_vehicle_collision_enabled"])
+        self.assertTrue(summary["lidar_vehicle_collision_enabled"])
 
-    def test_vehicle_lidar_is_visible_but_never_blocks_slot_or_planner(self):
+    def test_vehicle_lidar_inside_selected_free_slot_is_cleared_for_planning(self):
         cfg = {
             "bev_bounds": {
                 "x_min": -10.0,

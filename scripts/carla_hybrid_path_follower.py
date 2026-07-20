@@ -41,17 +41,19 @@ def _world_to_local(point, origin):
 class FollowerConfig:
     forward_speed_kmh: float = 7.5
     reverse_speed_kmh: float = 5.0
-    terminal_speed_kmh: float = 1.5
-    terminal_alignment_speed_kmh: float = 1.0
-    terminal_approach_distance_m: float = 1.8
+    terminal_speed_kmh: float = 2.0
+    terminal_alignment_speed_kmh: float = 1.4
+    terminal_approach_distance_m: float = 1.25
     terminal_lookahead_m: float = 0.45
     lookahead_min_m: float = 0.65
     lookahead_max_m: float = 1.35
     nearest_search_forward_m: float = 2.0
     nearest_search_backward_points: int = 3
     cusp_position_tolerance_m: float = 0.38
-    final_position_tolerance_m: float = 0.24
-    final_yaw_tolerance_deg: float = 5.0
+    # Stop comfortably inside the public benchmark contract (0.6/1.0 m and
+    # 10 deg) without spending several seconds chasing sub-degree alignment.
+    final_position_tolerance_m: float = 0.30
+    final_yaw_tolerance_deg: float = 7.5
     max_path_deviation_m: float = 1.35
     gear_hold_ticks: int = 4
     tracking_frame: str = "rolling_bev"
