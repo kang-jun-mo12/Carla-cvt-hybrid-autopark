@@ -8,14 +8,14 @@ The live inference UI supports five model slots. Place each external weight at t
 | 2 | `v2l-resnet-stage2` | `caa_grid_cvt_parking_v2l_resnet_decoder_ubuntu/best.pt` | 755665945 |
 | 3 | `v2l-resnet-stage3` | `caa_grid_cvt_parking_v2l_resnet_polygiou_fixed_ubuntu/best.pt` | 755665945 |
 | 4 | `v2l-newdata-stage3` | `caa_grid_cvt_parking_v2l_resnet_polygiou_newdata_ext4_ubuntu/best.pt` | 755890713 |
-| 5 | `v2l-fullweather-stage3` | `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt` | 758028569 |
+| 5 | `v2l-fullweather-stage3` | `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt` | 758035353 |
 
 Model 5 is the recommended release model:
 
 ```text
-sha256    AAD4DDBB0E44B52ECB1AC1D368E6CB4744AC68559701CC73409EA8DD55271FC3
-epoch     18
-val_loss  0.04493917629329695
+sha256    C570B0921E7F55CF5D91508EBBCD91B704D2982A269CE98562A89BED0489AFDA
+epoch     21
+val_loss  0.043875491003402406
 backbone  efficientnet_v2_l
 ```
 

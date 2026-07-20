@@ -2,7 +2,7 @@
 
 CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으로 변환하고, semantic LiDAR 장애물 계층과 결합해 사용자가 선택한 빈 주차 슬롯까지 Hybrid A* 경로를 생성·추종하는 자동주차 추론기입니다.
 
-이 저장소는 2026-07-20 기준 라이브 추론 코드와 문서를 정리한 공개용 패키지입니다. 권장 실행 모델은 전체 날씨 통합 데이터로 학습한 Model 5입니다.
+이 저장소는 2026-07-21 기준 라이브 추론 코드와 문서를 정리한 공개용 패키지입니다. 권장 실행 모델은 전체 날씨 통합 데이터로 학습한 Model 5입니다.
 
 ## 주요 기능
 
@@ -72,10 +72,10 @@ checkpoints/<모델 디렉터리>/best.pt
 
 ```text
 filename  best.pt
-bytes     758028569
-sha256    AAD4DDBB0E44B52ECB1AC1D368E6CB4744AC68559701CC73409EA8DD55271FC3
-epoch     18
-val_loss  0.04493917629329695
+bytes     758035353
+sha256    C570B0921E7F55CF5D91508EBBCD91B704D2982A269CE98562A89BED0489AFDA
+epoch     21
+val_loss  0.043875491003402406
 backbone  efficientnet_v2_l
 ```
 
@@ -204,7 +204,7 @@ CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
   -m tests.test_cvt_three_class_schema
 ```
 
-2026-07-20 기준 회귀 테스트 51개와 3클래스 forward/backward·구형 체크포인트 전환 smoke test가 통과했습니다.
+2026-07-21 기준 회귀 테스트 51개와 3클래스 forward/backward·구형 체크포인트 전환 smoke test가 통과했습니다.
 
 ## 문서
 
