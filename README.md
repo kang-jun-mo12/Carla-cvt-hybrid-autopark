@@ -60,6 +60,95 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 
 `start_latest.ps1`과 `start_model5.ps1`은 Model 5로 시작합니다. 실행 중 다른 슬롯 키를 누르면 해당 체크포인트를 워커가 다시 로드합니다.
 
+## 전체 파이프라인
+
+```mermaid
+flowchart LR
+    A["전·후·좌·우 RGB<br/>4 × 400×300"] --> B["EfficientNet-V2-L<br/>다중 스케일 특징"]
+    B --> C["카메라·기하 임베딩<br/>Cross-view attention"]
+    C --> D["BEV tokens<br/>16×16×264"]
+    D --> E["Segmentation·Center·Polygon heads"]
+    E --> F["주차 슬롯·차량 후처리<br/>빈 슬롯 판정"]
+    G["128채널 Semantic LiDAR"] --> H["비차량 장애물<br/>점유 계층"]
+    F --> I["CVT + LiDAR 융합"]
+    H --> I
+    I --> J["Hybrid A* + Reeds-Shepp"]
+    J --> K["속도 궤적 + 폐루프 추종"]
+    K --> L["CARLA VehicleControl"]
+```
+
+CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경망 입력이 아니라 CVT 후처리 결과와 결합되는 별도 안전·점유 계층이며, 보행자와 정적·동적 비차량 장애물을 경로 계획에 반영합니다.
+
+## Model 5 상세
+
+현재 권장 모델인 Model 5는 4개 카메라의 다중 시점 특징을 기하 임베딩과 cross-view attention으로 결합해 ego 중심 BEV를 생성합니다.
+
+| 항목 | Model 5 설정 |
+|---|---|
+| 입력 | `front`, `rear`, `left`, `right` RGB, 카메라별 `400×300`, FOV `100°` |
+| 백본 | ImageNet 사전학습 `EfficientNet-V2-L`, feature endpoint `3,5` |
+| Cross-view 표현 | pinhole-ray 기하 임베딩 + camera/level embedding + multi-head attention |
+| BEV query | `16×16` queries, `d_model=264`, attention heads `6`, FFN `1056` |
+| BEV 범위 | ego 기준 X/Y 각각 `-10~10m`, 총 `20×20m` |
+| 출력 BEV | `200×200`, `0.1m/pixel` |
+| 출력 클래스 | `parking`, `vehicle` 2클래스 sigmoid |
+| Dense heads | 2채널 segmentation + 2채널 center heatmap |
+| Polygon head | `1 anchor × 15 channels × 16×16` |
+| Polygon decoder | 264채널 ResNet decoder, 3 blocks |
+| 학습 파라미터 | `126,517,115`개, 약 `126.5M` |
+
+Polygon head의 15개 채널은 objectness 1개, class 2개, 네 꼭짓점 offset 8개, 꼭짓점 visibility 4개로 구성됩니다. 현재 Model 5 체크포인트는 2클래스 모델입니다. 코드와 smoke test는 보행자를 포함한 3클래스 스키마 및 구형 체크포인트 전환을 지원하지만, 라이브 보행자 장애물 처리는 현재 semantic LiDAR 계층이 담당합니다.
+
+## 학습 설정
+
+아래 값은 Model 5 `best.pt`의 체크포인트 메타데이터와 함께 저장된 설정을 기준으로 합니다.
+
+| 항목 | 값 |
+|---|---:|
+| 학습 샘플 | 51,376 |
+| 검증 샘플 | 2,160 |
+| 데이터 구성 | 전체 날씨 통합 manifest + 날씨 균형 검증 split |
+| Batch size | 6 |
+| 목표 epoch | 40 |
+| 현재 best epoch | 21 |
+| Optimizer | AdamW |
+| Learning rate | start `1.5e-4`, max `3.0e-4`, final `1.5e-5` |
+| Scheduler | OneCycle, warm-up 비율 `0.1` |
+| Weight decay | `1.0e-4` |
+| Mixed precision | CUDA BF16 AMP |
+| Gradient clipping | `1.0` |
+| Seed | 42 |
+
+Stage 3의 `val_loss`는 segmentation focal+dice, center heatmap, objectness, class, corner Smooth L1, polygon GIoU, visibility loss를 합한 가중 복합 손실입니다. 주요 가중치는 segmentation `1.0`, center `0.1`, objectness `0.75`, class `0.00625`, corner `0.05`, polygon GIoU `0.05`, visibility `0.003`입니다.
+
+### 모델 발전 및 체크포인트 결과
+
+| 슬롯 | 핵심 변경 | 학습/검증 샘플 | Best epoch | 저장된 `val_loss` |
+|---:|---|---:|---:|---:|
+| 1 | EfficientNet-V2-L 기본 decoder, Stage 2 | 3,519 / 885 | 39 | 0.112790 |
+| 2 | 3-block ResNet polygon decoder, Stage 2 | 3,519 / 885 | 19 | 0.134236 |
+| 3 | Polygon GIoU·visibility를 포함한 Stage 3 | 3,519 / 885 | 40 | 0.117928 |
+| 4 | 확장 데이터셋 Stage 3 | 8,448 / 2,198 | 34 | 0.087127 |
+| 5 | 전체 날씨 통합·균형 검증 Stage 3 | 51,376 / 2,160 | 21 | **0.043875** |
+
+슬롯별 데이터셋과 활성화된 loss 항목이 다르므로 위 `val_loss`를 동일 벤치마크의 순위처럼 직접 비교하면 안 됩니다. 이 표는 모델의 발전 과정과 각 체크포인트에 저장된 최적화 상태를 보여주기 위한 것입니다.
+
+## 성능 및 검증 결과
+
+| 항목 | 결과 | 측정 범위 |
+|---|---:|---|
+| Model 5 best validation loss | **0.0438754910** | epoch 21, 2,160개 검증 샘플의 Stage 3 복합 손실 |
+| Model 5 계열 live worker warm latency | median **91.7ms**, p95 **97.4ms**, mean **90.5ms** | RTX 5070 Ti 16GB, warm 32회, 전처리·forward·후처리 포함 |
+| 첫 요청 warm-up latency | 389.4ms | 같은 live 세션의 CUDA 초기화 포함 첫 요청 |
+| 폐루프 자동주차 완료 시간 | 약 **9.25초** | rolling-BEV bicycle-model 폐루프 시뮬레이션 |
+| 최고 후진 속도 | **4.81km/h** | 같은 폐루프 시뮬레이션 |
+| 최종 위치 오차 | 약 **0.14m** | 같은 폐루프 시뮬레이션 |
+| 자동 테스트 | 회귀 테스트 **51개** + 3클래스 schema smoke test 통과 | 카메라 저장, LiDAR, Hybrid A*, 추종, 날씨, 체크포인트 전환 |
+
+Live latency는 `2026-07-20 13:41:51` 세션의 Model 5 계열 체크포인트로 기록한 값입니다. 첫 요청을 제외한 32회의 범위는 `84.1~98.7ms`였으며, 선택한 실행 옵션에 따라 스냅샷 생성 비용이 포함됩니다. GPU, CUDA/PyTorch 버전, worker 모드, 시각화 및 다른 GPU 작업에 따라 달라질 수 있습니다.
+
+`val_loss`는 mAP, IoU 또는 실제 주차 성공률이 아니라 학습에 사용한 가중 복합 손실입니다. 아직 동일한 고정 평가셋의 클래스별 IoU/mAP, 날씨별 end-to-end 주차 성공률, 충돌률은 공개 벤치마크로 산출하지 않았습니다. 따라서 현재 수치는 모델 학습 상태와 시스템 회귀 검증을 설명하는 근거로 사용하고, 실제 차량 성능을 보장하는 지표로 해석하지 않아야 합니다.
+
 ## 체크포인트
 
 모든 `.pt` 파일은 GitHub 일반 파일 제한을 초과하므로 Git 추적에서 제외됩니다. 각 `best.pt`는 아래 형식으로 별도 배치해야 합니다.
