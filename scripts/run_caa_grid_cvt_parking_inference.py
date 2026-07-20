@@ -230,7 +230,7 @@ def parse_args():
         default=6,
     )
     parser.add_argument("--no-hybrid-path", action="store_true")
-    parser.add_argument("--hybrid-path-time-ms", type=float, default=8000.0)
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=30000.0)
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=5.0)
     parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
@@ -2379,6 +2379,11 @@ def main():
                                 reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                                 terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                                 initial_speed_kmh=vehicle_speed_kmh(vehicle),
+                                parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
+                                    pdc.parking_lot_polygon_world(),
+                                    vehicle.get_transform(),
+                                    z=0.0,
+                                )[:, :2].tolist(),
                             )
                             benchmark_recorder.update_from_plan(
                                 latest_hybrid_plan
@@ -2725,6 +2730,11 @@ def main():
                                         reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                                         terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                                         initial_speed_kmh=vehicle_speed_kmh(vehicle),
+                                        parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
+                                            pdc.parking_lot_polygon_world(),
+                                            vehicle.get_transform(),
+                                            z=0.0,
+                                        )[:, :2].tolist(),
                                     )
                                     astar_mode = "track" if latest_hybrid_plan.get("trackable") else "preview"
                                     status += " A*={} {}".format(

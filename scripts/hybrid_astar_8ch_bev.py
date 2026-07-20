@@ -504,6 +504,7 @@ class PlannerConfig:
     terminal_candidate_total_time_multiplier: float = 1.60
     terminal_first_candidate_fraction: float = 0.38
     terminal_candidate_min_time_s: float = 0.60
+    terminal_prefer_shortest_first: bool = False
 
     @property
     def yaw_resolution(self) -> float:
@@ -1410,7 +1411,11 @@ class HybridAStarPlanner:
         feasible = [item for item in candidates if item["dock_collision_free"]]
         feasible.sort(
             key=lambda item: (
-                -float(item["distance_m"]),
+                (
+                    float(item["distance_m"])
+                    if self.config.terminal_prefer_shortest_first
+                    else -float(item["distance_m"])
+                ),
                 -float(item["dock_min_clearance_m"]),
             )
         )

@@ -5,6 +5,9 @@ param(
     [string] $WeatherSet = "core",
     [ValidateRange(1, 100)]
     [int] $Repeats = 1,
+    [string] $EpisodeIds = "",
+    [ValidateRange(100, 300000)]
+    [double] $HybridPathTimeMs = 30000,
     [switch] $StartCarla,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]] $ExtraArgs
@@ -95,13 +98,23 @@ $arguments = @(
     "--worker-mode", "windows",
     "--windows-worker-python", $WorkerPython,
     "--weather-set", $WeatherSet,
-    "--repeats", [string]$Repeats
+    "--repeats", [string]$Repeats,
+    "--hybrid-path-time-ms",
+    $HybridPathTimeMs.ToString(
+        [System.Globalization.CultureInfo]::InvariantCulture
+    )
 )
+if ($EpisodeIds) {
+    $arguments += @("--episode-ids", $EpisodeIds)
+}
 if ($ExtraArgs) {
     $arguments += $ExtraArgs
 }
 
-$taskCount = if ($WeatherSet -eq "core") {
+$taskCount = if ($EpisodeIds) {
+    @($EpisodeIds -split "," | Where-Object { $_.Trim() }).Count
+}
+elseif ($WeatherSet -eq "core") {
     96 * $Repeats
 }
 else {

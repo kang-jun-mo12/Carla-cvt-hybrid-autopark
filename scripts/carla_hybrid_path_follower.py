@@ -72,6 +72,10 @@ class HybridPathFollower:
         self.segment_index = 0
         self.progress_index = 0
         self.gear_hold_ticks = 0
+        self.active_cusp_position_tolerance_m = float(
+            self.config.cusp_position_tolerance_m
+        )
+        self.active_gear_hold_ticks = int(self.config.gear_hold_ticks)
         self.active = False
         self.completed = False
         self.aborted = False
@@ -193,6 +197,29 @@ class HybridPathFollower:
         self.segment_index = 0
         self.progress_index = int(self.segments[0]["start"])
         self.gear_hold_ticks = 0
+        guarded_multi_cusp = bool(
+            ((plan or {}).get("collision_policy") or {}).get(
+                "parking_center_polygon_guard",
+                False,
+            )
+            and int(
+                ((plan or {}).get("path_quality") or {}).get(
+                    "gear_switches",
+                    0,
+                )
+            )
+            >= 3
+        )
+        self.active_cusp_position_tolerance_m = (
+            0.62
+            if guarded_multi_cusp
+            else float(self.config.cusp_position_tolerance_m)
+        )
+        self.active_gear_hold_ticks = (
+            2
+            if guarded_multi_cusp
+            else int(self.config.gear_hold_ticks)
+        )
         self.active = True
         self.completed = False
         self.aborted = False
@@ -218,6 +245,10 @@ class HybridPathFollower:
         self.segments = []
         self.segment_index = 0
         self.progress_index = 0
+        self.active_cusp_position_tolerance_m = float(
+            self.config.cusp_position_tolerance_m
+        )
+        self.active_gear_hold_ticks = int(self.config.gear_hold_ticks)
 
     def _steering_scale(self, speed_kmh):
         curve = self.specs.get("steering_curve") or [[0.0, 1.0], [20.0, 0.9], [60.0, 0.8], [120.0, 0.7]]
@@ -328,7 +359,11 @@ class HybridPathFollower:
         segment_end = states[int(segment["end"])]
         end_distance = math.hypot(float(segment_end[0]) - rear[0], float(segment_end[1]) - rear[1])
         last_segment = self.segment_index == len(self.segments) - 1
-        if not last_segment and end_distance <= float(self.config.cusp_position_tolerance_m):
+        if (
+            not last_segment
+            and end_distance
+            <= float(self.active_cusp_position_tolerance_m)
+        ):
             next_direction = int(self.segments[self.segment_index + 1]["direction"])
             if float(speed_kmh) > 0.35:
                 self.message = "stopping for gear change"
@@ -337,7 +372,7 @@ class HybridPathFollower:
             segment = self.segments[self.segment_index]
             direction = int(segment["direction"])
             self.progress_index = int(segment["start"])
-            self.gear_hold_ticks = int(self.config.gear_hold_ticks)
+            self.gear_hold_ticks = int(self.active_gear_hold_ticks)
             self.message = "gear {} segment {}/{}".format(
                 "R" if direction < 0 else "D", self.segment_index + 1, len(self.segments)
             )

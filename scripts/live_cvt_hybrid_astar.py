@@ -357,6 +357,148 @@ def _trailing_reverse_length(states):
     return float(total)
 
 
+def _opposite_lateral_excursion(states, target_y):
+    """Measure how far a path swings away from the target-side aisle."""
+    states = np.asarray(states, dtype=np.float64)
+    if states.size == 0:
+        return 0.0
+    lateral = states[:, 1]
+    if float(target_y) >= 0.0:
+        return float(max(0.0, -float(np.min(lateral))))
+    return float(max(0.0, float(np.max(lateral))))
+
+
+def _opposite_vehicle_center_excursion(states, vehicle, target_y):
+    centers = [
+        vehicle.rear_to_center(
+            float(state[0]),
+            float(state[1]),
+            float(state[2]),
+        )
+        for state in np.asarray(states, dtype=np.float64)
+    ]
+    if not centers:
+        return 0.0
+    return _opposite_lateral_excursion(
+        np.asarray(
+            [[center[0], center[1]] for center in centers],
+            dtype=np.float64,
+        ),
+        target_y,
+    )
+
+
+def _with_opposite_lateral_guard(
+    obstacle_mask,
+    target_y,
+    bev_cfg,
+    boundary_m=3.0,
+):
+    """Add a virtual lot-edge band opposite the selected parking slot."""
+    guarded = np.asarray(obstacle_mask, dtype=np.uint8).copy()
+    width = int(guarded.shape[1])
+    y_min = float(bev_cfg["y_min"])
+    y_max = float(bev_cfg["y_max"])
+    cell_y = np.linspace(y_min, y_max, width, endpoint=False)
+    limit = abs(float(boundary_m))
+    if float(target_y) >= 0.0:
+        guarded[:, cell_y < -limit] = 1
+    else:
+        guarded[:, cell_y > limit] = 1
+    return guarded
+
+
+def _with_parking_center_guard(
+    obstacle_mask,
+    parking_polygon_xy,
+    vehicle,
+    bev_cfg,
+    center_buffer_m=0.80,
+):
+    """Constrain the actor centre to the real lot polygon during search."""
+    guarded = np.asarray(obstacle_mask, dtype=np.uint8).copy()
+    height, width = guarded.shape
+    inside = np.zeros((height, width), dtype=np.uint8)
+    _fill_polygon(
+        inside,
+        np.asarray(parking_polygon_xy, dtype=np.float64),
+        bev_cfg,
+        1,
+    )
+    resolution = (
+        float(bev_cfg["y_max"]) - float(bev_cfg["y_min"])
+    ) / float(width)
+    expansion_m = max(
+        1.0,
+        0.5 * float(vehicle.length) - float(center_buffer_m),
+    )
+    radius = max(1, int(round(expansion_m / resolution)))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (2 * radius + 1, 2 * radius + 1),
+    )
+    expanded_inside = cv2.dilate(inside, kernel, iterations=1)
+    guarded[expanded_inside == 0] = 1
+    return guarded.astype(bool)
+
+
+def _vehicle_center_path_inside_polygon(
+    states,
+    vehicle,
+    polygon_xy,
+    tolerance=0.02,
+):
+    polygon = np.asarray(
+        polygon_xy if polygon_xy is not None else [],
+        dtype=np.float64,
+    ).reshape((-1, 2))
+    if len(polygon) < 3:
+        return True
+    for state in np.asarray(states, dtype=np.float64):
+        center = vehicle.rear_to_center(
+            float(state[0]),
+            float(state[1]),
+            float(state[2]),
+        )
+        if not point_in_polygon(
+            (float(center[0]), float(center[1])),
+            polygon,
+            tolerance=float(tolerance),
+        ):
+            return False
+    return True
+
+
+def _opposite_lateral_boundary_distance(polygon_xy, target_y):
+    """Intersect the opposite lateral ray from ego with a local boundary."""
+    polygon = np.asarray(
+        polygon_xy if polygon_xy is not None else [],
+        dtype=np.float64,
+    ).reshape((-1, 2))
+    if len(polygon) < 3:
+        return None
+    direction = -1.0 if float(target_y) >= 0.0 else 1.0
+    intersections = []
+    for first, second in zip(polygon, np.roll(polygon, -1, axis=0)):
+        x0, y0 = float(first[0]), float(first[1])
+        x1, y1 = float(second[0]), float(second[1])
+        if (x0 < 0.0 and x1 < 0.0) or (x0 > 0.0 and x1 > 0.0):
+            continue
+        dx = x1 - x0
+        if abs(dx) <= 1e-9:
+            for value in (y0, y1):
+                if direction * value > 0.0:
+                    intersections.append(abs(value))
+            continue
+        ratio = -x0 / dx
+        if ratio < -1e-9 or ratio > 1.0 + 1e-9:
+            continue
+        y = y0 + ratio * (y1 - y0)
+        if direction * y > 0.0:
+            intersections.append(abs(y))
+    return float(min(intersections)) if intersections else None
+
+
 def _candidate_quality(result, states, vehicle, goal_offset_m):
     metrics = path_quality_metrics(states, vehicle)
     clearance = float(result.min_clearance_m)
@@ -487,9 +629,10 @@ def plan_live_cvt_prediction(
     target_slot=None,
     forward_speed_kmh=7.5,
     reverse_speed_kmh=5.0,
-    terminal_speed_kmh=1.5,
-    terminal_alignment_speed_kmh=1.0,
+    terminal_speed_kmh=2.0,
+    terminal_alignment_speed_kmh=1.4,
     initial_speed_kmh=0.0,
+    parking_boundary_polygon_xy=None,
 ):
     """Generate an exact ego-frame parking path from one live CVT result."""
     if prediction is None:
@@ -506,6 +649,22 @@ def plan_live_cvt_prediction(
 
     bev_cfg = dict(DEFAULT_BEV_CFG if bev_cfg is None else bev_cfg)
     vehicle = vehicle_config_from_live_specs(vehicle_specs)
+    target_range_m = math.hypot(
+        float(center[0]) - float(vehicle.bbox_center_x),
+        float(center[1]) - float(vehicle.bbox_center_y),
+    )
+    far_edge_route = target_range_m >= 7.50
+    prefer_shortest_terminal = target_range_m < 7.25
+    opposite_boundary_m = _opposite_lateral_boundary_distance(
+        parking_boundary_polygon_xy,
+        float(center[1]),
+    )
+    lateral_guard_m = (
+        float(opposite_boundary_m) + 0.10
+        if opposite_boundary_m is not None
+        and float(opposite_boundary_m) < 9.5
+        else None
+    )
     approach_side = (
         "right"
         if float(center[1]) < float(vehicle.bbox_center_y)
@@ -515,7 +674,11 @@ def plan_live_cvt_prediction(
     # reverse arc. Keep the smaller envelope on left approaches so Hybrid A*
     # does not choose an outbound detour, and reserve the empirically required
     # extra clearance on right approaches where the controller cuts inward.
-    vehicle.safety_margin = 0.25 if approach_side == "right" else 0.18
+    vehicle.safety_margin = (
+        0.35
+        if far_edge_route
+        else (0.25 if approach_side == "right" else 0.18)
+    )
     obstacle = obstacle_mask_from_prediction(prediction, target, vehicle, bev_cfg)
     physical_obstacle = obstacle_mask_from_prediction(
         prediction,
@@ -577,36 +740,62 @@ def plan_live_cvt_prediction(
         remaining = remaining_budget_s()
         if remaining <= 0.05:
             break
-        # Give the smooth high-resolution profile one short chance on simple
-        # scenes, then preserve most of the wall-clock budget for the much
-        # faster obstacle-detour search.  Difficult live scenes used to spend
-        # five seconds here before the feasible search even started.
-        candidate_budget = min(
-            remaining,
-            1.25,
-            max(0.65, 0.16 * total_budget_s),
-        )
-        config = PlannerConfig(
-            max_time_s=candidate_budget,
-            max_expansions=120000,
-            analytic_refine_expansions=max(240, min(3000, int(round(450.0 * candidate_budget)))),
-            terminal_candidate_total_time_multiplier=1.0,
-            terminal_dock_distances_m=(2.40, 1.20),
-            terminal_dock_min_length_m=MIN_REVERSE_PARK_TERMINAL_M,
-            terminal_first_candidate_fraction=0.85,
-            terminal_candidate_min_time_s=0.45,
-        )
-        planner = HybridAStarPlanner(vehicle, config, obstacle)
         goal = vehicle.center_to_rear(float(candidate_center[0]), float(candidate_center[1]), float(yaw))
-        result = planner.plan_with_terminal_dock(start, goal, start_direction=start_direction)
-        search_profile = "quality_precise"
-        collision_policy = {
-            "approach": "conservative_lidar_safety_dilation",
-            "terminal": "conservative_lidar_safety_dilation",
-            "physical_vehicle_footprint_preserved": True,
-        }
+        if far_edge_route:
+            candidate_budget = min(
+                remaining,
+                max(8.0, 0.40 * total_budget_s),
+            )
+            config = _physical_clearance_detour_config(candidate_budget)
+            config.terminal_prefer_shortest_first = (
+                prefer_shortest_terminal
+            )
+            planner = HybridAStarPlanner(
+                vehicle,
+                config,
+                physical_obstacle,
+                terminal_obstacle_mask=physical_obstacle,
+            )
+            result = planner.plan_with_terminal_dock(
+                start,
+                goal,
+                start_direction=start_direction,
+            )
+            search_profile = "physical_clearance_detour"
+            collision_policy = {
+                "approach": "exact_vehicle_on_filtered_lidar_cells",
+                "terminal": "exact_vehicle_on_filtered_lidar_cells",
+                "physical_vehicle_footprint_preserved": True,
+                "tsr_first_far_edge_topology": True,
+            }
+        else:
+            # Common near/middle poses retain the fast, precise first pass.
+            candidate_budget = min(
+                remaining,
+                1.25,
+                max(0.65, 0.16 * total_budget_s),
+            )
+            config = PlannerConfig(
+                max_time_s=candidate_budget,
+                max_expansions=120000,
+                analytic_refine_expansions=max(240, min(3000, int(round(450.0 * candidate_budget)))),
+                terminal_candidate_total_time_multiplier=1.0,
+                terminal_dock_distances_m=(2.40, 1.20),
+                terminal_dock_min_length_m=MIN_REVERSE_PARK_TERMINAL_M,
+                terminal_first_candidate_fraction=0.85,
+                terminal_candidate_min_time_s=0.45,
+                terminal_prefer_shortest_first=prefer_shortest_terminal,
+            )
+            planner = HybridAStarPlanner(vehicle, config, obstacle)
+            result = planner.plan_with_terminal_dock(start, goal, start_direction=start_direction)
+            search_profile = "quality_precise"
+            collision_policy = {
+                "approach": "conservative_lidar_safety_dilation",
+                "terminal": "conservative_lidar_safety_dilation",
+                "physical_vehicle_footprint_preserved": True,
+            }
         if not result.success:
-            failures.append("quality search: {}".format(result.message))
+            failures.append("{} search: {}".format(search_profile, result.message))
 
             # Do not spend the remaining budget on several almost-identical
             # 12 cm goal offsets when the central staging pose merely timed
@@ -618,14 +807,23 @@ def plan_live_cvt_prediction(
             if candidate_index == 0 and detour_remaining > 0.10:
                 detour_budget = min(
                     detour_remaining,
-                    max(2.50, 0.50 * total_budget_s),
+                    (
+                        max(4.0, 0.20 * total_budget_s)
+                        if far_edge_route
+                        else max(2.50, 0.50 * total_budget_s)
+                    ),
                 )
                 config = _wide_detour_planner_config(
                     detour_budget,
                     terminal_dock_enabled=True,
                 )
+                config.terminal_prefer_shortest_first = (
+                    prefer_shortest_terminal
+                )
                 planner = HybridAStarPlanner(vehicle, config, obstacle)
                 result = planner.plan_with_terminal_dock(start, goal, start_direction=start_direction)
+                if result.success:
+                    search_profile = "wide_detour_feasible"
                 if not result.success:
                     failures.append("wide detour search: {}".format(result.message))
                     # Last feasibility tier: remove only the artificial 10 cm
@@ -644,11 +842,29 @@ def plan_live_cvt_prediction(
                     config = _physical_clearance_detour_config(
                         recovery_budget,
                     )
+                    config.terminal_prefer_shortest_first = (
+                        prefer_shortest_terminal
+                    )
+                    recovery_obstacle = physical_obstacle
+                    if far_edge_route:
+                        # The filtered LiDAR/CVT union can retain a single
+                        # 10 cm raster shell that disconnects a genuinely
+                        # traversable aisle.  Remove only that outer shell;
+                        # the complete vehicle rectangle and 35 cm tracking
+                        # margin remain in the collision checker.
+                        recovery_obstacle = cv2.erode(
+                            np.asarray(
+                                physical_obstacle,
+                                dtype=np.uint8,
+                            ),
+                            np.ones((3, 3), dtype=np.uint8),
+                            iterations=1,
+                        ).astype(bool)
                     planner = HybridAStarPlanner(
                         vehicle,
                         config,
-                        physical_obstacle,
-                        terminal_obstacle_mask=physical_obstacle,
+                        recovery_obstacle,
+                        terminal_obstacle_mask=recovery_obstacle,
                     )
                     result = planner.plan_with_terminal_dock(
                         start,
@@ -674,6 +890,13 @@ def plan_live_cvt_prediction(
                             )
                         ),
                     }
+                    if far_edge_route:
+                        search_profile = (
+                            "physical_clearance_raster_shell_recovery"
+                        )
+                        collision_policy[
+                            "removed_outer_raster_shell_m"
+                        ] = 0.10
 
                 # The weighted coarse result decides only the homotopy (which
                 # side of the obstacle to use).  It is never accepted blindly
@@ -683,7 +906,15 @@ def plan_live_cvt_prediction(
                 # steering effort and obstacle proximity.
                 topology_result = result
                 refinement_remaining = remaining_budget_s()
-                if total_budget_s < 10.0:
+                if (
+                    search_profile
+                    == "physical_clearance_raster_shell_recovery"
+                ):
+                    failures.append(
+                        "quality refinement omitted for raster-shell recovery; "
+                        "retaining validated topology"
+                    )
+                elif total_budget_s < 10.0:
                     failures.append(
                         "quality refinement omitted in latency-bounded live mode; "
                         "retaining validated topology"
@@ -705,6 +936,9 @@ def plan_live_cvt_prediction(
                         )
                     refinement_config = _guided_quality_planner_config(refinement_budget)
                     refinement_config.terminal_candidate_total_time_multiplier = 1.0
+                    refinement_config.terminal_prefer_shortest_first = (
+                        prefer_shortest_terminal
+                    )
                     refinement_obstacle = obstacle
                     terminal_obstacle = None
                     if search_profile == "physical_clearance_detour":
@@ -768,6 +1002,438 @@ def plan_live_cvt_prediction(
             else:
                 continue
 
+        # Most far-edge scenes are solved by the shorter 35 cm envelope.  A
+        # small subset needs more closed-loop tracking room because the route
+        # spends a long distance at high steering.  Escalate only those paths
+        # to 41 cm instead of forcing every far scene onto a long homotopy.
+        if (
+            result.success
+            and far_edge_route
+            and remaining_budget_s() > 0.10
+        ):
+            raster_recovery_path = (
+                search_profile
+                == "physical_clearance_raster_shell_recovery"
+            )
+            far_metrics = path_quality_metrics(
+                np.asarray(result.states, dtype=np.float64),
+                vehicle,
+            )
+            far_boundary_risk = (
+                parking_boundary_polygon_xy is not None
+                and not _vehicle_center_path_inside_polygon(
+                    result.states,
+                    vehicle,
+                    parking_boundary_polygon_xy,
+                )
+            )
+            if (
+                float(far_metrics["steering_effort_m"]) > 5.5
+                and not far_boundary_risk
+            ):
+                safer_vehicle = vehicle_config_from_live_specs(vehicle_specs)
+                safer_vehicle.safety_margin = (
+                    0.50 if approach_side == "right" else 0.41
+                )
+                safer_obstacle = obstacle_mask_from_prediction(
+                    prediction,
+                    target,
+                    safer_vehicle,
+                    bev_cfg,
+                    lidar_clearance_mode="physical",
+                )
+                if raster_recovery_path:
+                    safer_obstacle = cv2.erode(
+                        np.asarray(safer_obstacle, dtype=np.uint8),
+                        np.ones((3, 3), dtype=np.uint8),
+                        iterations=1,
+                    ).astype(bool)
+                safer_budget = min(
+                    remaining_budget_s(),
+                    max(
+                        8.0,
+                        (
+                            (
+                                0.25
+                                if raster_recovery_path
+                                else 0.85
+                            )
+                            if approach_side == "right"
+                            else 0.35
+                        )
+                        * total_budget_s,
+                    ),
+                )
+                safer_config = _physical_clearance_detour_config(safer_budget)
+                # A far-edge safety search must not trade clearance for a
+                # multi-cusp route that cannot finish inside the 40 s closed-
+                # loop protocol.  Keep the 50/41 cm envelope, but strongly
+                # prefer the one-switch approach-plus-dock topology.
+                safer_config.gear_switch_cost = 12.0
+                safer_config.terminal_prefer_shortest_first = (
+                    prefer_shortest_terminal
+                )
+                safer_result = HybridAStarPlanner(
+                    safer_vehicle,
+                    safer_config,
+                    safer_obstacle,
+                    terminal_obstacle_mask=safer_obstacle,
+                ).plan_with_terminal_dock(
+                    start,
+                    goal,
+                    start_direction=start_direction,
+                )
+                safer_center_inside = (
+                    safer_result.success
+                    and (
+                        parking_boundary_polygon_xy is None
+                        or _vehicle_center_path_inside_polygon(
+                            safer_result.states,
+                            safer_vehicle,
+                            parking_boundary_polygon_xy,
+                        )
+                    )
+                )
+                if safer_result.success and safer_center_inside:
+                    result = safer_result
+                    vehicle = safer_vehicle
+                    config = safer_config
+                    search_profile = (
+                        "physical_clearance_high_curvature_raster_safety"
+                        if raster_recovery_path
+                        else "physical_clearance_high_curvature_safety"
+                    )
+                    collision_policy = {
+                        "approach": "exact_vehicle_on_filtered_lidar_cells",
+                        "terminal": "exact_vehicle_on_filtered_lidar_cells",
+                        "physical_vehicle_footprint_preserved": True,
+                        "high_curvature_margin_escalation": True,
+                    }
+                    if raster_recovery_path:
+                        collision_policy[
+                            "removed_outer_raster_shell_m"
+                        ] = 0.10
+                else:
+                    raster_safer_result = None
+                    if (
+                        approach_side == "right"
+                        and not raster_recovery_path
+                        and remaining_budget_s() > 0.10
+                    ):
+                        raster_safer_obstacle = cv2.erode(
+                            np.asarray(
+                                safer_obstacle,
+                                dtype=np.uint8,
+                            ),
+                            np.ones((3, 3), dtype=np.uint8),
+                            iterations=1,
+                        ).astype(bool)
+                        raster_safer_config = (
+                            _physical_clearance_detour_config(
+                                min(
+                                    remaining_budget_s(),
+                                    max(
+                                        4.0,
+                                        0.25 * total_budget_s,
+                                    ),
+                                )
+                            )
+                        )
+                        raster_safer_config.terminal_prefer_shortest_first = (
+                            prefer_shortest_terminal
+                        )
+                        raster_safer_config.gear_switch_cost = 12.0
+                        raster_safer_result = HybridAStarPlanner(
+                            safer_vehicle,
+                            raster_safer_config,
+                            raster_safer_obstacle,
+                            terminal_obstacle_mask=raster_safer_obstacle,
+                        ).plan_with_terminal_dock(
+                            start,
+                            goal,
+                            start_direction=start_direction,
+                        )
+                    raster_safer_center_inside = (
+                        raster_safer_result is not None
+                        and raster_safer_result.success
+                        and (
+                            parking_boundary_polygon_xy is None
+                            or _vehicle_center_path_inside_polygon(
+                                raster_safer_result.states,
+                                safer_vehicle,
+                                parking_boundary_polygon_xy,
+                            )
+                        )
+                    )
+                    if raster_safer_center_inside:
+                        result = raster_safer_result
+                        vehicle = safer_vehicle
+                        config = raster_safer_config
+                        search_profile = (
+                            "physical_clearance_high_curvature_raster_safety"
+                        )
+                        collision_policy = {
+                            "approach": "exact_vehicle_on_filtered_lidar_cells",
+                            "terminal": "exact_vehicle_on_filtered_lidar_cells",
+                            "physical_vehicle_footprint_preserved": True,
+                            "high_curvature_margin_escalation": True,
+                            "removed_outer_raster_shell_m": 0.10,
+                        }
+                    else:
+                        safer_failure = (
+                            safer_result.message
+                            if not safer_result.success
+                            else "candidate path exited parking polygon"
+                        )
+                        failures.append(
+                            "high-curvature clearance escalation: {}; "
+                            "retaining validated 0.35 m path".format(
+                                safer_failure
+                            )
+                        )
+
+        # A short precise solution can still make an unnecessarily deep swing
+        # into the aisle opposite the selected slot.  That geometry was the
+        # remaining source of boundary exits in near-slot evaluation.  Spend
+        # extra search time only for this risky shape, then keep the route
+        # with the smaller opposite-side excursion.
+        opposite_excursion = _opposite_lateral_excursion(
+            result.states,
+            float(center[1]),
+        )
+        opposite_center_excursion = (
+            _opposite_vehicle_center_excursion(
+                result.states,
+                vehicle,
+                float(center[1]),
+            )
+        )
+        shape_rescue_remaining = remaining_budget_s()
+        if (
+            result.success
+            and lateral_guard_m is not None
+            and (
+                opposite_excursion > 2.0
+                or opposite_center_excursion + 0.10
+                >= float(opposite_boundary_m)
+            )
+            and shape_rescue_remaining > 0.10
+        ):
+            rescue_vehicle = vehicle_config_from_live_specs(vehicle_specs)
+            rescue_vehicle.safety_margin = (
+                0.35
+                if far_edge_route
+                else float(vehicle.safety_margin)
+            )
+            rescue_obstacle = obstacle_mask_from_prediction(
+                prediction,
+                target,
+                rescue_vehicle,
+                bev_cfg,
+                lidar_clearance_mode="physical",
+            )
+            if parking_boundary_polygon_xy is not None:
+                rescue_obstacle = _with_parking_center_guard(
+                    rescue_obstacle,
+                    parking_boundary_polygon_xy,
+                    rescue_vehicle,
+                    bev_cfg,
+                    center_buffer_m=(
+                        0.0 if far_edge_route else 0.80
+                    ),
+                )
+            else:
+                rescue_obstacle = _with_opposite_lateral_guard(
+                    rescue_obstacle,
+                    float(center[1]),
+                    bev_cfg,
+                    boundary_m=lateral_guard_m,
+                )
+            rescue_budget = min(
+                shape_rescue_remaining,
+                max(
+                    12.00 if far_edge_route else 3.00,
+                    (
+                        0.40 if far_edge_route else 0.25
+                    )
+                    * total_budget_s,
+                ),
+            )
+            rescue_config = _physical_clearance_detour_config(rescue_budget)
+            rescue_config.terminal_prefer_shortest_first = (
+                prefer_shortest_terminal
+            )
+            rescue_planner = HybridAStarPlanner(
+                rescue_vehicle,
+                rescue_config,
+                rescue_obstacle,
+                terminal_obstacle_mask=rescue_obstacle,
+            )
+            rescue_result = rescue_planner.plan_with_terminal_dock(
+                start,
+                goal,
+                start_direction=start_direction,
+            )
+            if rescue_result.success:
+                shape_margin_escalated = False
+                rescue_metrics = path_quality_metrics(
+                    np.asarray(
+                        rescue_result.states,
+                        dtype=np.float64,
+                    ),
+                    rescue_vehicle,
+                )
+                if (
+                    not far_edge_route
+                    and
+                    float(rescue_metrics["steering_effort_m"]) > 4.5
+                    and remaining_budget_s() > 0.10
+                ):
+                    safer_rescue_vehicle = (
+                        vehicle_config_from_live_specs(vehicle_specs)
+                    )
+                    safer_rescue_vehicle.safety_margin = (
+                        0.45
+                        if approach_side == "right"
+                        else 0.35
+                    )
+                    safer_rescue_obstacle = (
+                        obstacle_mask_from_prediction(
+                            prediction,
+                            target,
+                            safer_rescue_vehicle,
+                            bev_cfg,
+                            lidar_clearance_mode="physical",
+                        )
+                    )
+                    if parking_boundary_polygon_xy is not None:
+                        safer_rescue_obstacle = (
+                            _with_parking_center_guard(
+                                safer_rescue_obstacle,
+                                parking_boundary_polygon_xy,
+                                safer_rescue_vehicle,
+                                bev_cfg,
+                                center_buffer_m=0.80,
+                            )
+                        )
+                    else:
+                        safer_rescue_obstacle = (
+                            _with_opposite_lateral_guard(
+                                safer_rescue_obstacle,
+                                float(center[1]),
+                                bev_cfg,
+                                boundary_m=lateral_guard_m,
+                            )
+                        )
+                    safer_rescue_config = (
+                        _physical_clearance_detour_config(
+                            min(
+                                remaining_budget_s(),
+                                max(
+                                    3.0,
+                                    (
+                                        0.50
+                                        if approach_side == "right"
+                                        else 0.25
+                                    )
+                                    * total_budget_s,
+                                ),
+                            )
+                        )
+                    )
+                    safer_rescue_config.terminal_prefer_shortest_first = (
+                        prefer_shortest_terminal
+                    )
+                    safer_rescue_result = HybridAStarPlanner(
+                        safer_rescue_vehicle,
+                        safer_rescue_config,
+                        safer_rescue_obstacle,
+                        terminal_obstacle_mask=safer_rescue_obstacle,
+                    ).plan_with_terminal_dock(
+                        start,
+                        goal,
+                        start_direction=start_direction,
+                    )
+                    if safer_rescue_result.success:
+                        rescue_result = safer_rescue_result
+                        rescue_vehicle = safer_rescue_vehicle
+                        rescue_config = safer_rescue_config
+                        shape_margin_escalated = True
+                    else:
+                        failures.append(
+                            "shape-rescue margin escalation: {}; retaining "
+                            "validated boundary path".format(
+                                safer_rescue_result.message
+                            )
+                        )
+                rescue_excursion = _opposite_lateral_excursion(
+                    rescue_result.states,
+                    float(center[1]),
+                )
+                original_center_inside = (
+                    _vehicle_center_path_inside_polygon(
+                        result.states,
+                        vehicle,
+                        parking_boundary_polygon_xy,
+                    )
+                )
+                rescue_center_inside = (
+                    _vehicle_center_path_inside_polygon(
+                        rescue_result.states,
+                        rescue_vehicle,
+                        parking_boundary_polygon_xy,
+                    )
+                )
+                if (
+                    (
+                        rescue_center_inside
+                        and not original_center_inside
+                    )
+                    or rescue_excursion + 0.05
+                    < opposite_excursion
+                ):
+                    result = rescue_result
+                    vehicle = rescue_vehicle
+                    config = rescue_config
+                    search_profile = "physical_clearance_shape_rescue"
+                    collision_policy = {
+                        "approach": "exact_vehicle_on_filtered_lidar_cells",
+                        "terminal": "exact_vehicle_on_filtered_lidar_cells",
+                        "physical_vehicle_footprint_preserved": True,
+                        "opposite_lateral_excursion_rescue": True,
+                        "opposite_lateral_guard_m": float(
+                            lateral_guard_m
+                        ),
+                        "parking_center_polygon_guard": bool(
+                            parking_boundary_polygon_xy is not None
+                        ),
+                        "shape_margin_escalated": bool(
+                            shape_margin_escalated
+                        ),
+                    }
+                    opposite_excursion = rescue_excursion
+                    opposite_center_excursion = (
+                        _opposite_vehicle_center_excursion(
+                            result.states,
+                            vehicle,
+                            float(center[1]),
+                        )
+                    )
+                else:
+                    failures.append(
+                        "shape rescue retained original path: lateral excursion "
+                        "{:.2f} m >= {:.2f} m".format(
+                            rescue_excursion,
+                            opposite_excursion - 0.05,
+                        )
+                    )
+            else:
+                failures.append(
+                    "physical-clearance shape rescue: {}".format(
+                        rescue_result.message
+                    )
+                )
+
         final = result.states[-1]
         final_corners = vehicle.corners_from_rear(float(final[0]), float(final[1]), float(final[2]))
         inside = all(point_in_polygon(corner, polygon, tolerance=0.18) for corner in final_corners)
@@ -780,15 +1446,73 @@ def plan_live_cvt_prediction(
             continue
 
         states = np.asarray(result.states, dtype=np.float64)
+        trajectory_config = SpeedTrajectoryConfig(
+            forward_speed_kmh=float(forward_speed_kmh),
+            reverse_speed_kmh=float(reverse_speed_kmh),
+            terminal_speed_kmh=float(terminal_speed_kmh),
+            terminal_alignment_speed_kmh=float(terminal_alignment_speed_kmh),
+        )
+        if (
+            search_profile == "physical_clearance_shape_rescue"
+            and not far_edge_route
+            and (
+                opposite_excursion > 1.5
+                or (
+                    approach_side == "right"
+                    and float(vehicle.safety_margin) >= 0.44
+                )
+            )
+        ):
+            # Full-lock near-boundary arcs are particularly sensitive to the
+            # real CARLA steering transient.  Slow only this risky profile so
+            # the closed-loop vehicle stays on the collision-checked curve.
+            trajectory_config.forward_speed_kmh = min(
+                trajectory_config.forward_speed_kmh,
+                5.0,
+            )
+            trajectory_config.reverse_speed_kmh = min(
+                trajectory_config.reverse_speed_kmh,
+                5.0,
+            )
+            trajectory_config.max_lateral_acceleration_mps2 = 0.45
+            trajectory_config.steering_slowdown_gain = 2.40
+        if (
+            search_profile
+            in (
+                "physical_clearance_high_curvature_safety",
+                "physical_clearance_high_curvature_raster_safety",
+            )
+            and approach_side == "right"
+        ):
+            if float(vehicle.safety_margin) >= 0.49:
+                trajectory_config.forward_speed_kmh = min(
+                    trajectory_config.forward_speed_kmh,
+                    7.5,
+                )
+                trajectory_config.reverse_speed_kmh = min(
+                    trajectory_config.reverse_speed_kmh,
+                    6.0,
+                )
+                trajectory_config.max_lateral_acceleration_mps2 = 0.70
+                trajectory_config.steering_slowdown_gain = 1.80
+            else:
+                trajectory_config.forward_speed_kmh = min(
+                    trajectory_config.forward_speed_kmh,
+                    6.0,
+                )
+                trajectory_config.reverse_speed_kmh = min(
+                    trajectory_config.reverse_speed_kmh,
+                    4.0,
+                )
+                trajectory_config.max_lateral_acceleration_mps2 = 0.50
+                trajectory_config.steering_slowdown_gain = 2.20
+            collision_policy[
+                "right_high_curvature_tracking_slowdown"
+            ] = True
         trajectory, trajectory_profile = time_parameterize_trajectory(
             states,
             vehicle,
-            SpeedTrajectoryConfig(
-                forward_speed_kmh=float(forward_speed_kmh),
-                reverse_speed_kmh=float(reverse_speed_kmh),
-                terminal_speed_kmh=float(terminal_speed_kmh),
-                terminal_alignment_speed_kmh=float(terminal_alignment_speed_kmh),
-            ),
+            trajectory_config,
             initial_speed_kmh=float(initial_speed_kmh),
         )
         centers = [vehicle.rear_to_center(float(row[0]), float(row[1]), float(row[2]))[:2] for row in states]
@@ -796,6 +1520,20 @@ def plan_live_cvt_prediction(
         planner_kind = (
             "precise_hybrid_astar_physical_clearance_detour_refined"
             if search_profile == "physical_clearance_detour_refined"
+            else
+            "precise_hybrid_astar_physical_clearance_shape_rescue"
+            if search_profile == "physical_clearance_shape_rescue"
+            else
+            "precise_hybrid_astar_physical_clearance_high_curvature"
+            if search_profile
+            in (
+                "physical_clearance_high_curvature_safety",
+                "physical_clearance_high_curvature_raster_safety",
+            )
+            else
+            "precise_hybrid_astar_physical_clearance_raster_recovery"
+            if search_profile
+            == "physical_clearance_raster_shell_recovery"
             else
             "precise_hybrid_astar_terminal_dock_detour_refined"
             if search_profile == "wide_detour_quality_refined"
@@ -829,6 +1567,18 @@ def plan_live_cvt_prediction(
             "min_clearance_m": float(result.min_clearance_m),
             "tracking_safety_margin_m": float(vehicle.safety_margin),
             "approach_side": approach_side,
+            "target_range_m": float(target_range_m),
+            "far_edge_route": bool(far_edge_route),
+            "prefer_shortest_terminal": bool(prefer_shortest_terminal),
+            "opposite_lateral_excursion_m": float(opposite_excursion),
+            "opposite_vehicle_center_excursion_m": float(
+                opposite_center_excursion
+            ),
+            "opposite_lateral_boundary_m": (
+                float(opposite_boundary_m)
+                if opposite_boundary_m is not None
+                else None
+            ),
             "min_turning_radius_m": float(vehicle.min_turning_radius),
             "vehicle_specs": dict(vehicle_specs or {}),
             "final_vehicle_corners": final_corners,
@@ -979,6 +1729,9 @@ def plan_live_cvt_prediction(
             "min_clearance_m": float(result.min_clearance_m),
             "tracking_safety_margin_m": float(vehicle.safety_margin),
             "approach_side": approach_side,
+            "target_range_m": float(target_range_m),
+            "far_edge_route": bool(far_edge_route),
+            "prefer_shortest_terminal": bool(prefer_shortest_terminal),
             "min_turning_radius_m": float(vehicle.min_turning_radius),
             "vehicle_specs": dict(vehicle_specs or {}),
             "final_vehicle_corners": final_corners,

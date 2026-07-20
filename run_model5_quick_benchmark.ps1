@@ -5,7 +5,7 @@ param(
     [ValidateRange(0, 95)]
     [int] $EpisodeOffset = 0,
     [ValidateRange(500, 30000)]
-    [int] $PlanningTimeMs = 8000,
+    [int] $PlanningTimeMs = 30000,
     [ValidateRange(1.0, 10.0)]
     [double] $ReverseSpeedKmh = 7.5
 )

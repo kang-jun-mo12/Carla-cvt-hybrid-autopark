@@ -150,7 +150,7 @@ def parse_args():
     parser.add_argument("--lidar-static-min-component-points", type=int, default=3)
     parser.add_argument("--lidar-static-safety-margin-m", type=float, default=0.10)
     parser.add_argument("--lidar-static-slot-min-cells", type=int, default=6)
-    parser.add_argument("--hybrid-path-time-ms", type=float, default=8000.0)
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=30000.0)
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
@@ -210,6 +210,11 @@ def parse_args():
         type=int,
         default=0,
         help="Skip this many manifest tasks before the diagnostic subset.",
+    )
+    parser.add_argument(
+        "--episode-ids",
+        default="",
+        help="Diagnostic-only comma-separated fixed-protocol episode IDs.",
     )
     parser.add_argument("--manifest-only", action="store_true")
     return parser.parse_args()
@@ -489,9 +494,20 @@ def max_collision_impulse(events):
 def evaluation_mode(args):
     return (
         "diagnostic_subset"
-        if int(getattr(args, "episode_limit", 0)) > 0
+        if (
+            int(getattr(args, "episode_limit", 0)) > 0
+            or bool(str(getattr(args, "episode_ids", "")).strip())
+        )
         else "fixed_protocol"
     )
+
+
+def json_default(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError("not JSON serializable: {}".format(type(value).__name__))
 
 
 def make_timeout_row(
@@ -640,6 +656,7 @@ def run_driving_episode(
     collision_buffer["last_event"] = None
     collision_buffer["count"] = 0
     lot_polygon = pdc.parking_lot_polygon_world()
+    tracking_trace = []
 
     while True:
         snapshot = world.get_snapshot()
@@ -673,6 +690,27 @@ def run_driving_episode(
         world.tick()
 
         transform = vehicle.get_transform()
+        tracking_trace.append(
+            {
+                "elapsed_s": float(
+                    world.get_snapshot().timestamp.elapsed_seconds
+                    - start_sim_time
+                ),
+                "x": float(transform.location.x),
+                "y": float(transform.location.y),
+                "yaw_deg": float(transform.rotation.yaw),
+                "speed_kmh": float(live.vehicle_speed_kmh(vehicle)),
+                "reverse": bool(command["reverse"]),
+                "steer": float(command["steer"]),
+                "throttle": float(command["throttle"]),
+                "brake": float(command["brake"]),
+                "path_error_m": command.get("path_error_m"),
+                "nearest_index": command.get("nearest_index"),
+                "target_index": command.get("target_index"),
+                "planned_speed_kmh": command.get("planned_speed_kmh"),
+                "status": command.get("status", ""),
+            }
+        )
         if not vehicle_inside_parking_area(vehicle, lot_polygon):
             outbound = True
             termination_reason = "left_parking_area"
@@ -716,6 +754,7 @@ def run_driving_episode(
         "outbound": bool(outbound),
         "termination_reason": termination_reason,
         "collision_events": list(collision_buffer.get("events", [])),
+        "tracking_trace": tracking_trace,
     }
 
 
@@ -809,14 +848,39 @@ def main():
     test_slots = selected_test_slots(args, all_slots)
     tasks = task_manifest(args, test_slots)
     full_task_count = len(tasks)
-    episode_offset = max(0, int(args.episode_offset))
-    if episode_offset > 0 or int(args.episode_limit) > 0:
+    requested_episode_ids = [
+        int(value.strip())
+        for value in str(args.episode_ids).split(",")
+        if value.strip()
+    ]
+    if requested_episode_ids:
+        if len(requested_episode_ids) != len(set(requested_episode_ids)):
+            raise ValueError("--episode-ids must not contain duplicates")
+        requested_set = set(requested_episode_ids)
+        tasks_by_id = {
+            int(task["episode_id"]): task
+            for task in tasks
+        }
+        missing = [
+            episode_id
+            for episode_id in requested_episode_ids
+            if episode_id not in tasks_by_id
+        ]
+        if missing:
+            raise ValueError("unknown --episode-ids: {}".format(missing))
+        tasks = [
+            tasks_by_id[episode_id]
+            for episode_id in requested_episode_ids
+        ]
+    else:
+        episode_offset = max(0, int(args.episode_offset))
         end = (
             episode_offset + int(args.episode_limit)
             if int(args.episode_limit) > 0
             else None
         )
-        tasks = tasks[episode_offset:end]
+        if episode_offset > 0 or end is not None:
+            tasks = tasks[episode_offset:end]
     run_dir = build_run_dir(args)
     episodes_path = os.path.join(run_dir, "benchmark_episodes.csv")
     protocol_path = os.path.join(run_dir, "benchmark_protocol.json")
@@ -1090,7 +1154,10 @@ def main():
                     ),
                     flush=True,
                 )
-                if matched_slot is not None and int(args.episode_limit) > 0:
+                if (
+                    matched_slot is not None
+                    and evaluation_mode(args) == "diagnostic_subset"
+                ):
                     debug_vehicle = vehicle_config_from_live_specs(vehicle_specs)
                     safety_mask = obstacle_mask_from_prediction(
                         prediction,
@@ -1142,8 +1209,32 @@ def main():
                         reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                         terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                         initial_speed_kmh=0.0,
+                        parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
+                            pdc.parking_lot_polygon_world(),
+                            vehicle.get_transform(),
+                            z=0.0,
+                        )[:, :2].tolist(),
                     )
                     planner_time_s = float(plan.get("elapsed_s", 0.0))
+                    if evaluation_mode(args) == "diagnostic_subset":
+                        with open(
+                            os.path.join(
+                                run_dir,
+                                "episode_{:03d}_plan.json".format(task_index),
+                            ),
+                            "w",
+                        ) as stream:
+                            json.dump(
+                                {
+                                    "matched_slot": matched_slot,
+                                    "vehicle_specs": vehicle_specs,
+                                    "plan": plan,
+                                },
+                                stream,
+                                indent=2,
+                                sort_keys=True,
+                                default=json_default,
+                            )
                     if not plan.get("trackable"):
                         row = make_timeout_row(
                             task,
@@ -1167,6 +1258,23 @@ def main():
                             all_slots,
                             collision_buffer,
                         )
+                        if evaluation_mode(args) == "diagnostic_subset":
+                            with open(
+                                os.path.join(
+                                    run_dir,
+                                    "episode_{:03d}_tracking.json".format(
+                                        task_index
+                                    ),
+                                ),
+                                "w",
+                            ) as stream:
+                                json.dump(
+                                    run_result.get("tracking_trace", []),
+                                    stream,
+                                    indent=2,
+                                    sort_keys=True,
+                                    default=json_default,
+                                )
                         row = complete_episode_row(
                             task,
                             args,

@@ -1,0 +1,25 @@
+{
+  "AIT_s": 0.06700895625302412,
+  "AOE_deg": 1.066477638424508,
+  "APE_m": 0.4480835491741097,
+  "APT_s": 27.028723807014682,
+  "CR_percent": 0.0,
+  "NTFR_percent": 0.0,
+  "NTSR_percent": 0.0,
+  "OR_percent": 0.0,
+  "TFR_percent": 0.0,
+  "TR_percent": 2.0833333333333335,
+  "TSR_percent": 97.91666666666667,
+  "by_weather": {},
+  "counts": {
+    "collision": 0,
+    "non_target_failure": 0,
+    "non_target_success": 0,
+    "outbound": 0,
+    "target_failure": 0,
+    "target_success": 94,
+    "timeout": 2
+  },
+  "episodes": 96,
+  "protocol": "e2e-parking-v2-compatible"
+}
