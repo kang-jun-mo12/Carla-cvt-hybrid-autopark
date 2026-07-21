@@ -13,9 +13,9 @@ The live inference UI supports five model slots. Place each external weight at t
 Model 5 is the recommended release model:
 
 ```text
-sha256    C570B0921E7F55CF5D91508EBBCD91B704D2982A269CE98562A89BED0489AFDA
-epoch     21
-val_loss  0.043875491003402406
+sha256    B05B83B66CBB268011A4E704FA2FA9E79BFA85D41A47FCCB14C87F06DCBEC33A
+epoch     22
+val_loss  0.04349132139339215
 backbone  efficientnet_v2_l
 ```
 

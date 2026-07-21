@@ -71,7 +71,7 @@ powershell.exe -ExecutionPolicy Bypass -File `
    - CVT 순전파
    - segmentation 및 polygon 후처리
 
-워커 기본 포트는 `127.0.0.1:47673`이다. Python 실행기의 코드 기본값은 model 4지만 공개 패키지의 `start_latest.ps1`과 `start_model5.ps1`은 model 5로 시작한다. UI의 `1/2/3/4/5` 키로 체크포인트를 즉시 전환할 수 있다. Model 5는 전체 날씨 통합 데이터로 학습한 `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt`이고, 현재 배포 기준 저장 epoch는 21, 검증 손실은 `0.0438754910`이다.
+워커 기본 포트는 `127.0.0.1:47673`이다. Python 실행기의 코드 기본값은 model 4지만 공개 패키지의 `start_latest.ps1`과 `start_model5.ps1`은 model 5로 시작한다. UI의 `1/2/3/4/5` 키로 체크포인트를 즉시 전환할 수 있다. Model 5는 전체 날씨 통합 데이터로 학습한 `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt`이고, 현재 배포 기준 저장 epoch는 22, 검증 손실은 `0.0434913214`이다.
 
 ## 4. 사용자 입력 상태 흐름
 
@@ -644,4 +644,4 @@ run-logs/caa_grid_cvt_live_<timestamp>/
 - BEV₀ 회전·이동 동시 재투영
 - 최종 자동 정지
 
-2026-07-21 기준 CVT 카메라 저장, semantic LiDAR 계층, Hybrid A*, 라이브 자동주차 및 추종 관련 회귀 테스트 62개가 통과했다. 별도의 3클래스 CPU smoke test에서도 forward/backward와 구형 2클래스 체크포인트 전환이 통과했다. rolling-BEV bicycle 폐루프 시뮬레이션에서는 약 9.25초에 자동주차가 완료됐고, 최고 후진 속도 4.81km/h, 최종 위치 오차 약 0.14m를 확인했다.
+2026-07-21 기준 CVT 카메라 저장, semantic LiDAR 계층, Hybrid A*, 라이브 자동주차 및 추종 관련 회귀 테스트 65개가 통과했다. 별도의 3클래스 CPU smoke test에서도 forward/backward와 구형 2클래스 체크포인트 전환이 통과했다. rolling-BEV bicycle 폐루프 시뮬레이션에서는 약 9.25초에 자동주차가 완료됐고, 최고 후진 속도 4.81km/h, 최종 위치 오차 약 0.14m를 확인했다.
