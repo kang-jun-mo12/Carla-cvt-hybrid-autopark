@@ -14,3 +14,7 @@
 *.png binary
 *.jpg binary
 *.jpeg binary
+
+# Preserve benchmark evidence byte-for-byte so the published SHA-256 values
+# match the artifacts produced by the evaluator.
+docs/results/model5_epoch22_core96_20260721/* -text whitespace=cr-at-eol

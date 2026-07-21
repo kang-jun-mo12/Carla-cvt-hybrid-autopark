@@ -49,6 +49,13 @@ from carla_weather_control import (
     nearest_weather_preset_index,
     step_weather,
 )
+from parking_benchmark import (
+    DEFAULT_LATERAL_TOLERANCE_M,
+    DEFAULT_LONGITUDINAL_TOLERANCE_M,
+    DEFAULT_TIMEOUT_S,
+    DEFAULT_YAW_TOLERANCE_DEG,
+    ParkingEpisodeRecorder,
+)
 
 try:
     import msvcrt
@@ -223,10 +230,35 @@ def parse_args():
         default=6,
     )
     parser.add_argument("--no-hybrid-path", action="store_true")
-    parser.add_argument("--hybrid-path-time-ms", type=float, default=12000.0)
+    parser.add_argument("--hybrid-path-time-ms", type=float, default=30000.0)
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=5.0)
-    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=1.5)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
+    parser.add_argument(
+        "--benchmark-evaluation-mode",
+        choices=("interactive", "fixed_protocol"),
+        default="interactive",
+    )
+    parser.add_argument(
+        "--benchmark-timeout-s",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+    )
+    parser.add_argument(
+        "--benchmark-lateral-tolerance-m",
+        type=float,
+        default=DEFAULT_LATERAL_TOLERANCE_M,
+    )
+    parser.add_argument(
+        "--benchmark-longitudinal-tolerance-m",
+        type=float,
+        default=DEFAULT_LONGITUDINAL_TOLERANCE_M,
+    )
+    parser.add_argument(
+        "--benchmark-yaw-tolerance-deg",
+        type=float,
+        default=DEFAULT_YAW_TOLERANCE_DEG,
+    )
     parser.add_argument("--log-dir", default=os.path.join(ROOT, "run-logs"))
     parser.set_defaults(no_seg_fallback=True, no_seg_refine=True)
     return parser.parse_args()
@@ -455,7 +487,7 @@ def connect_worker(args, timeout_s=120.0):
                         ),
                         flush=True,
                     )
-                return conn
+                return conn, reply
             last_error = RuntimeError(reply)
         except Exception as exc:
             last_error = exc
@@ -1866,7 +1898,8 @@ def main():
     current_model_slot = model_slot_for_checkpoint(args.checkpoint, model_presets)
     current_model_label = format_model_label(current_model_slot, model_presets)
     worker_proc = start_worker(args)
-    conn = connect_worker(args)
+    conn, worker_status = connect_worker(args)
+    current_model_epoch = worker_status.get("epoch")
 
     client = carla.Client(args.host, args.port)
     client.set_timeout(30.0)
@@ -1911,6 +1944,19 @@ def main():
         carla.Rotation(yaw=pdc.SPAWN_YAW),
     )
     vehicle = world.spawn_actor(vehicle_bp, spawn_point)
+    collision_buffer = {"events": [], "last_event": None, "count": 0}
+    collision_sensor = world.spawn_actor(
+        bp_lib.find("sensor.other.collision"),
+        carla.Transform(),
+        attach_to=vehicle,
+    )
+    collision_sensor.listen(pdc.make_collision_callback(collision_buffer))
+    print(
+        "[benchmark] collision sensor ON id={}".format(
+            int(collision_sensor.id)
+        ),
+        flush=True,
+    )
     set_spectator(world, vehicle)
     vehicle_specs = vehicle_specs_from_actor(vehicle, pdc.LIDAR_CONFIG)
     print(
@@ -2030,6 +2076,72 @@ def main():
     big_font = pygame.font.SysFont("monospace", 18)
     clock = pygame.time.Clock()
     run_dir, log_file, log_writer = make_run_logger(args)
+    benchmark_log_path = os.path.join(
+        run_dir,
+        "parking_benchmark_episodes.csv",
+    )
+    benchmark_recorder = ParkingEpisodeRecorder(
+        benchmark_log_path,
+        evaluation_mode=args.benchmark_evaluation_mode,
+        lateral_tolerance_m=args.benchmark_lateral_tolerance_m,
+        longitudinal_tolerance_m=args.benchmark_longitudinal_tolerance_m,
+        yaw_tolerance_deg=args.benchmark_yaw_tolerance_deg,
+        timeout_s=args.benchmark_timeout_s,
+    )
+    print(
+        (
+            "[benchmark] {} mode={} success=(lateral<={:.2f}m, "
+            "longitudinal<={:.2f}m, yaw<={:.1f}deg) timeout={:.1f}s"
+        ).format(
+            benchmark_log_path,
+            args.benchmark_evaluation_mode,
+            float(args.benchmark_lateral_tolerance_m),
+            float(args.benchmark_longitudinal_tolerance_m),
+            float(args.benchmark_yaw_tolerance_deg),
+            float(args.benchmark_timeout_s),
+        ),
+        flush=True,
+    )
+
+    def finish_benchmark(
+        reason,
+        completed=False,
+        timed_out=False,
+    ):
+        if benchmark_recorder.active is None:
+            return None
+        snapshot = world.get_snapshot()
+        row = benchmark_recorder.finish(
+            vehicle.get_transform(),
+            end_wall_time=time.time(),
+            end_sim_time=float(snapshot.timestamp.elapsed_seconds),
+            end_frame=int(snapshot.frame),
+            collision_events=collision_buffer.get("events") or [],
+            completed=bool(completed),
+            timed_out=bool(timed_out),
+            termination_reason=str(reason),
+        )
+        if row is not None:
+            print(
+                (
+                    "[benchmark] episode={} outcome={} success={} "
+                    "pos={:.3f}m lateral={:.3f}m longitudinal={:.3f}m "
+                    "yaw={:.2f}deg time={:.2f}s collisions={}"
+                ).format(
+                    row["episode_id"],
+                    row["outcome"],
+                    bool(row["success"]),
+                    float(row["position_error_m"]),
+                    float(row["lateral_error_m"]),
+                    float(row["longitudinal_error_m"]),
+                    float(row["orientation_error_deg"]),
+                    float(row["duration_s"]),
+                    int(row["collision_count"]),
+                ),
+                flush=True,
+            )
+        return row
+
     control_log_path = os.path.join(run_dir, "autopark_control_log.csv")
     control_log_file = open(control_log_path, "w", newline="")
     control_fields = [
@@ -2080,6 +2192,7 @@ def main():
     try:
         while True:
             clock.tick(args.fps)
+            benchmark_finish_request = None
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     if pygame.time.get_ticks() < ignore_quit_until_ms:
@@ -2131,6 +2244,7 @@ def main():
                                 selecting_autopark_slot = False
                                 pending_autopark = False
                                 pending_snapshot = False
+                                finish_benchmark("cancelled: LiDAR state changed")
                                 path_follower.clear(
                                     "LiDAR state changed; press R to infer again"
                                 )
@@ -2159,6 +2273,7 @@ def main():
                             or path_follower.completed
                             or path_follower.aborted
                         ):
+                            finish_benchmark("cancelled by R")
                             path_follower.clear("auto parking cancelled by R")
                             pending_autopark = False
                             selecting_autopark_slot = False
@@ -2187,11 +2302,13 @@ def main():
                             pygame.K_5: "5",
                         }[event.key]
                         try:
+                            finish_benchmark("cancelled: model changed")
                             status = "loading model {}".format(format_model_label(slot, model_presets))
                             print("[model] {}".format(status), flush=True)
                             reply = load_worker_model(conn, args, model_presets, slot)
                             current_model_slot = slot
                             current_model_label = format_model_label(current_model_slot, model_presets)
+                            current_model_epoch = reply.get("epoch")
                             latest_prediction = None
                             latest_hybrid_plan = None
                             latest_oracle = None
@@ -2226,6 +2343,31 @@ def main():
                         )
                         print("[auto-park] {}".format(status), flush=True)
                         try:
+                            if benchmark_recorder.active is not None:
+                                finish_benchmark("cancelled: replaced by a new selected slot")
+                            benchmark_snapshot = world.get_snapshot()
+                            benchmark_episode_id = benchmark_recorder.start(
+                                clicked_slot,
+                                vehicle.get_transform(),
+                                start_wall_time=time.time(),
+                                start_sim_time=float(
+                                    benchmark_snapshot.timestamp.elapsed_seconds
+                                ),
+                                start_frame=int(benchmark_snapshot.frame),
+                                model=current_model_label,
+                                checkpoint_epoch=current_model_epoch,
+                                weather=current_weather_name,
+                                inference_time_s=float(latest_latency) / 1000.0,
+                                collision_event_index=len(
+                                    collision_buffer.get("events") or []
+                                ),
+                            )
+                            print(
+                                "[benchmark] episode={} selected; planning".format(
+                                    benchmark_episode_id
+                                ),
+                                flush=True,
+                            )
                             latest_hybrid_plan = plan_live_cvt_prediction(
                                 latest_prediction,
                                 vehicle_specs=vehicle_specs,
@@ -2237,6 +2379,14 @@ def main():
                                 reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                                 terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                                 initial_speed_kmh=vehicle_speed_kmh(vehicle),
+                                parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
+                                    pdc.parking_lot_polygon_world(),
+                                    vehicle.get_transform(),
+                                    z=0.0,
+                                )[:, :2].tolist(),
+                            )
+                            benchmark_recorder.update_from_plan(
+                                latest_hybrid_plan
                             )
                             selecting_autopark_slot = False
                             if latest_hybrid_plan.get("trackable"):
@@ -2257,11 +2407,17 @@ def main():
                                 )
                                 status = path_follower.message
                                 print("[auto-park] {}".format(status), flush=True)
+                                finish_benchmark(
+                                    "planner abort: {}".format(status)
+                                )
                         except Exception as exc:
                             selecting_autopark_slot = False
                             path_follower.cancel("AUTO ABORT selected-slot planner error: {}".format(exc))
                             status = path_follower.message
                             print("[auto-park] {}".format(status), flush=True)
+                            finish_benchmark(
+                                "planner error: {}".format(exc)
+                            )
 
             keys = pygame.key.get_pressed()
             now_ms = pygame.time.get_ticks()
@@ -2290,6 +2446,7 @@ def main():
                 status = "manual override: slot selection cancelled"
                 print("[auto-park] slot selection cancelled by manual override", flush=True)
             if manual_override and (path_follower.active or path_follower.completed or path_follower.aborted):
+                finish_benchmark("cancelled: manual override")
                 path_follower.clear("manual override")
                 status = "manual override: auto parking released"
                 print("[auto-park] manual override", flush=True)
@@ -2300,7 +2457,39 @@ def main():
                 velocity = vehicle.get_velocity()
                 follower_speed = 3.6 * math.sqrt(velocity.x ** 2 + velocity.y ** 2 + velocity.z ** 2)
                 follower_transform = vehicle.get_transform()
+                benchmark_snapshot = world.get_snapshot()
+                if (
+                    benchmark_recorder.active is not None
+                    and path_follower.active
+                    and benchmark_recorder.elapsed(
+                        benchmark_snapshot.timestamp.elapsed_seconds
+                    )
+                    >= float(args.benchmark_timeout_s)
+                ):
+                    path_follower.cancel(
+                        "AUTO ABORT: benchmark timeout {:.1f}s".format(
+                            float(args.benchmark_timeout_s)
+                        )
+                    )
+                    benchmark_finish_request = (
+                        path_follower.message,
+                        False,
+                        True,
+                    )
                 command = path_follower.update(follower_transform, follower_speed, dt=1.0 / float(args.fps))
+                if benchmark_finish_request is None:
+                    if path_follower.completed:
+                        benchmark_finish_request = (
+                            path_follower.message,
+                            True,
+                            False,
+                        )
+                    elif path_follower.aborted:
+                        benchmark_finish_request = (
+                            path_follower.message,
+                            False,
+                            False,
+                        )
                 control = carla.VehicleControl(
                     throttle=float(command["throttle"]),
                     brake=float(command["brake"]),
@@ -2349,6 +2538,35 @@ def main():
 
             tick_frame = world.tick()
             wait_for_camera_frame(tick_frame, avm_buffers, timeout_s=1.5)
+            if benchmark_recorder.active is not None:
+                collision_begin = int(
+                    benchmark_recorder.active.get(
+                        "collision_event_index",
+                        0,
+                    )
+                )
+                if len(collision_buffer.get("events") or []) > collision_begin:
+                    path_follower.cancel(
+                        "AUTO ABORT: collision detected by benchmark sensor"
+                    )
+                    vehicle.apply_control(
+                        carla.VehicleControl(
+                            throttle=0.0,
+                            brake=1.0,
+                            hand_brake=True,
+                        )
+                    )
+                    benchmark_finish_request = (
+                        path_follower.message,
+                        False,
+                        False,
+                    )
+            if benchmark_finish_request is not None:
+                finish_benchmark(
+                    benchmark_finish_request[0],
+                    completed=benchmark_finish_request[1],
+                    timed_out=benchmark_finish_request[2],
+                )
             sensors_ready = all(avm_buffers[name][0] is not None for name in CAMERAS)
             if sensors_ready:
                 infer_counter += 1
@@ -2512,6 +2730,11 @@ def main():
                                         reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                                         terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                                         initial_speed_kmh=vehicle_speed_kmh(vehicle),
+                                        parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
+                                            pdc.parking_lot_polygon_world(),
+                                            vehicle.get_transform(),
+                                            z=0.0,
+                                        )[:, :2].tolist(),
                                     )
                                     astar_mode = "track" if latest_hybrid_plan.get("trackable") else "preview"
                                     status += " A*={} {}".format(
@@ -2762,6 +2985,16 @@ def main():
     finally:
         topdown_pedestrian_state["active"] = False
         try:
+            finish_benchmark("cancelled: application exit")
+        except Exception as exc:
+            print(
+                "[benchmark-warning] failed to close active episode: {}".format(
+                    exc
+                ),
+                flush=True,
+            )
+        benchmark_recorder.close()
+        try:
             conn.send({"cmd": "close"})
             conn.close()
         except Exception:
@@ -2778,6 +3011,7 @@ def main():
         for cam in avm_cameras.values():
             destroy_actor(cam)
         destroy_actor(lidar_sensor)
+        destroy_actor(collision_sensor)
         destroy_actor(topdown_camera)
         for pedestrian in stationary_pedestrians:
             destroy_actor(pedestrian)

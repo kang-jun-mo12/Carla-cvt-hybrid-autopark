@@ -71,7 +71,7 @@ powershell.exe -ExecutionPolicy Bypass -File `
    - CVT 순전파
    - segmentation 및 polygon 후처리
 
-워커 기본 포트는 `127.0.0.1:47673`이다. Python 실행기의 코드 기본값은 model 4지만 공개 패키지의 `start_latest.ps1`과 `start_model5.ps1`은 model 5로 시작한다. UI의 `1/2/3/4/5` 키로 체크포인트를 즉시 전환할 수 있다. Model 5는 전체 날씨 통합 데이터로 학습한 `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt`이고, 현재 배포 기준 저장 epoch는 21, 검증 손실은 `0.0438754910`이다.
+워커 기본 포트는 `127.0.0.1:47673`이다. Python 실행기의 코드 기본값은 model 4지만 공개 패키지의 `start_latest.ps1`과 `start_model5.ps1`은 model 5로 시작한다. UI의 `1/2/3/4/5` 키로 체크포인트를 즉시 전환할 수 있다. Model 5는 전체 날씨 통합 데이터로 학습한 `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt`이고, 현재 배포 기준 저장 epoch는 22, 검증 손실은 `0.0434913214`이다.
 
 ## 4. 사용자 입력 상태 흐름
 
@@ -505,8 +505,8 @@ phase
 |---|---:|
 | 전진 | `7.5km/h` |
 | 후진 | `5.0km/h` |
-| 종단 삽입 | `1.5km/h` |
-| 종단 자세 정렬 | `1.0km/h` |
+| 종단 삽입 | `2.0km/h` |
+| 종단 자세 정렬 | `1.4km/h` |
 
 계획 조향이 클수록 자동 감속한다.
 
@@ -515,7 +515,7 @@ steer_ratio = abs(steer) / max_steer
 target_speed = base_speed / (1 + 1.6 × steer_ratio)
 ```
 
-최종 segment의 남은 경로가 1.8m 이하이면 종단 삽입 속도로 제한한다. 이 구간에서 yaw 오차가 5°보다 크면 자세 정렬 속도로 한 번 더 제한한다. Tesla 소프트웨어 제한인 전진 12km/h, 후진 10km/h를 넘지 않는다.
+최종 segment의 남은 경로가 1.25m 이하이면 종단 삽입 속도로 제한한다. 이 구간에서 yaw 오차가 7.5°보다 크면 자세 정렬 속도로 한 번 더 제한한다. Tesla 소프트웨어 제한인 전진 12km/h, 후진 10km/h를 넘지 않는다.
 
 속도 오차로 throttle과 brake를 계산한다.
 
@@ -537,11 +537,11 @@ brake = clamp(0.14 + 0.12 × (-speed_error), 0, 0.65)
 최종 후륜축에 대해 다음 조건을 확인한다.
 
 - 남은 경로 길이 ≤ 0.45m
-- 위치 오차 ≤ 0.24m
-- yaw 오차 ≤ 5°
+- 위치 오차 ≤ 0.30m
+- yaw 오차 ≤ 7.5°
 - 속도 ≤ 0.35km/h
 
-남은 경로와 위치는 허용 범위에 들어왔지만 yaw가 맞지 않으면 제동을 고정하지 않는다. `ALIGN` 상태에서 1.0km/h 이하로 마지막 경로를 계속 추종하며, 위치·yaw·진행 조건을 모두 만족한 뒤에만 최종 제동한다.
+남은 경로와 위치는 허용 범위에 들어왔지만 yaw가 맞지 않으면 제동을 고정하지 않는다. `ALIGN` 상태에서 1.4km/h 이하로 마지막 경로를 계속 추종하며, 위치·yaw·진행 조건을 모두 만족한 뒤에만 최종 제동한다.
 
 완료 시 다음 제어를 유지한다.
 
@@ -644,4 +644,4 @@ run-logs/caa_grid_cvt_live_<timestamp>/
 - BEV₀ 회전·이동 동시 재투영
 - 최종 자동 정지
 
-2026-07-21 기준 CVT 카메라 저장, semantic LiDAR 계층, Hybrid A*, 라이브 자동주차 및 추종 관련 회귀 테스트 51개가 통과했다. 별도의 3클래스 CPU smoke test에서도 forward/backward와 구형 2클래스 체크포인트 전환이 통과했다. rolling-BEV bicycle 폐루프 시뮬레이션에서는 약 9.25초에 자동주차가 완료됐고, 최고 후진 속도 4.81km/h, 최종 위치 오차 약 0.14m를 확인했다.
+2026-07-21 기준 CVT 카메라 저장, semantic LiDAR 계층, Hybrid A*, 라이브 자동주차 및 추종 관련 회귀 테스트 65개가 통과했다. 별도의 3클래스 CPU smoke test에서도 forward/backward와 구형 2클래스 체크포인트 전환이 통과했다. rolling-BEV bicycle 폐루프 시뮬레이션에서는 약 9.25초에 자동주차가 완료됐고, 최고 후진 속도 4.81km/h, 최종 위치 오차 약 0.14m를 확인했다.
