@@ -349,44 +349,6 @@ def analyze_dynamic_risk(
     }
 
 
-def pedestrian_proximity_hazard(
-    tracks,
-    reverse=False,
-    ego_half_length=2.3,
-    ego_half_width=1.0,
-    clearance_m=0.65,
-    hard_stop_distance_m=2.5,
-):
-    """Find a pedestrian already inside the near travel corridor."""
-    direction = -1.0 if reverse else 1.0
-    hazards = []
-    for track in tracks or []:
-        if str(track.get("class_name", "")) != "pedestrian":
-            continue
-        travel_x = direction * float(track.get("x", 0.0))
-        lateral_y = float(track.get("y", 0.0))
-        half_l = 0.5 * float(track.get("length", 0.8))
-        half_w = 0.5 * float(track.get("width", 0.7))
-        longitudinal_clearance = travel_x - float(ego_half_length) - half_l
-        lateral_limit = float(ego_half_width) + half_w + float(clearance_m)
-        if (
-            travel_x >= -0.5 * float(ego_half_length)
-            and longitudinal_clearance <= float(hard_stop_distance_m)
-            and abs(lateral_y) <= lateral_limit
-        ):
-            hazards.append(
-                {
-                    "object_id": int(track.get("object_id", -1)),
-                    "longitudinal_clearance_m": float(
-                        longitudinal_clearance
-                    ),
-                    "lateral_m": lateral_y,
-                }
-            )
-    hazards.sort(key=lambda item: item["longitudinal_clearance_m"])
-    return hazards
-
-
 def _track_sort_key(track, direction):
     travel_x = direction * float(track["x"])
     lateral = abs(float(track["y"]))
@@ -436,68 +398,23 @@ def build_policy_observation(dynamic_state, command, speed_kmh):
     return obs, risk
 
 
-class RuleBasedResidualPolicy(object):
-    """Safe fallback with the same two-action contract as the SAC actor."""
-
-    def __init__(self, slow_ttc_s=3.0, emergency_ttc_s=1.15):
-        self.slow_ttc_s = float(slow_ttc_s)
-        self.emergency_ttc_s = float(emergency_ttc_s)
-
-    def predict(self, dynamic_state, command, speed_kmh):
-        tracks = list((dynamic_state or {}).get("tracks", []))
-        reverse = bool((command or {}).get("reverse", False))
-        risk = analyze_dynamic_risk(tracks, float(speed_kmh) / 3.6, reverse=reverse)
-        ttc = float(risk["min_ttc_s"])
-        if not math.isfinite(ttc) or ttc >= self.slow_ttc_s:
-            return np.asarray([1.0, 0.0], dtype=np.float32), risk
-        if ttc <= self.emergency_ttc_s:
-            speed_scale = 0.0
-        else:
-            speed_scale = (ttc - self.emergency_ttc_s) / max(
-                0.01, self.slow_ttc_s - self.emergency_ttc_s
-            )
-        steer_action = 0.0
-        if risk["risky_tracks"]:
-            obstacle = risk["risky_tracks"][0]
-            lateral = float(obstacle["y"])
-            if abs(lateral) > 0.10 and ttc > self.emergency_ttc_s:
-                steer_action = -math.copysign(0.55, lateral)
-                if reverse:
-                    steer_action *= -1.0
-        return np.asarray([speed_scale, steer_action], dtype=np.float32), risk
-
-
 class DynamicAvoidanceController(object):
-    """Apply a residual action while retaining an independent hard safety stop."""
+    """Apply only the binary Q-learning normal/stop gate."""
 
     def __init__(
         self,
-        steer_residual_limit=0.18,
-        slow_ttc_s=3.0,
-        emergency_ttc_s=1.15,
         clearance_m=0.65,
-        pedestrian_hard_stop_distance_m=2.5,
         ego_half_length=2.3,
         ego_half_width=1.0,
-        safety_shield_enabled=True,
     ):
-        self.steer_residual_limit = float(steer_residual_limit)
-        self.slow_ttc_s = float(slow_ttc_s)
-        self.emergency_ttc_s = float(emergency_ttc_s)
         self.clearance_m = float(clearance_m)
-        self.pedestrian_hard_stop_distance_m = float(
-            pedestrian_hard_stop_distance_m
-        )
         self.ego_half_length = float(ego_half_length)
         self.ego_half_width = float(ego_half_width)
-        self.safety_shield_enabled = bool(safety_shield_enabled)
-        self.rule_policy = RuleBasedResidualPolicy(slow_ttc_s, emergency_ttc_s)
-        self.previous_action = np.asarray([1.0, 0.0], dtype=np.float32)
 
     def reset(self):
-        self.previous_action[:] = (1.0, 0.0)
+        return None
 
-    def apply(self, command, dynamic_state, speed_kmh, policy_action=None, policy_name="rule"):
+    def apply(self, command, dynamic_state, speed_kmh, policy_action):
         adjusted = dict(command)
         tracks = list((dynamic_state or {}).get("tracks", []))
         reverse = bool(command.get("reverse", False))
@@ -509,64 +426,36 @@ class DynamicAvoidanceController(object):
             ego_half_width=self.ego_half_width,
             clearance_m=self.clearance_m,
         )
-        if policy_action is None:
-            action, _ = self.rule_policy.predict(dynamic_state, command, speed_kmh)
-            policy_name = "rule"
+        raw = np.asarray(
+            [] if policy_action is None else policy_action,
+            dtype=np.float32,
+        ).reshape(-1)
+        valid_q_action = bool(
+            len(raw) >= 2
+            and np.all(np.isfinite(raw[:2]))
+            and abs(float(raw[1])) <= 1e-6
+            and (
+                abs(float(raw[0]) - 1.0) <= 1e-6
+                or abs(float(raw[0]) + 1.0) <= 1e-6
+            )
+        )
+        if valid_q_action:
+            action = np.asarray(
+                [0.5 * (float(raw[0]) + 1.0), 0.0],
+                dtype=np.float32,
+            )
         else:
-            raw = np.asarray(policy_action, dtype=np.float32).reshape(-1)
-            if len(raw) < 2 or not np.all(np.isfinite(raw[:2])):
-                action, _ = self.rule_policy.predict(dynamic_state, command, speed_kmh)
-                policy_name = "rule-fallback"
-            else:
-                # SAC actions are conventionally in [-1, 1].
-                action = np.asarray(
-                    [0.5 * (np.clip(raw[0], -1.0, 1.0) + 1.0), np.clip(raw[1], -1.0, 1.0)],
-                    dtype=np.float32,
-                )
+            # There is no alternative-policy fallback.  Missing or malformed Q output
+            # closes the gate so the vehicle cannot silently continue under
+            # a different policy.
+            action = np.asarray([0.0, 0.0], dtype=np.float32)
 
+        # TTC and clearance remain observation/telemetry features only. They
+        # never override the Q-table's normal/stop decision.
         ttc = float(risk["min_ttc_s"])
-        pedestrian_hazards = pedestrian_proximity_hazard(
-            tracks,
-            reverse=reverse,
-            ego_half_length=self.ego_half_length,
-            ego_half_width=self.ego_half_width,
-            clearance_m=self.clearance_m,
-            hard_stop_distance_m=self.pedestrian_hard_stop_distance_m,
-        )
-        pedestrian_hazard_detected = bool(pedestrian_hazards)
-        ttc_hazard_detected = bool(
-            math.isfinite(ttc) and ttc <= self.emergency_ttc_s
-        )
-        pedestrian_hard_stop = bool(
-            self.safety_shield_enabled and pedestrian_hazard_detected
-        )
-        emergency = bool(
-            self.safety_shield_enabled
-            and (pedestrian_hazard_detected or ttc_hazard_detected)
-        )
-        if emergency:
-            action[:] = (0.0, 0.0)
-            self.previous_action = action.copy()
-        elif str(policy_name) == "qlearning":
-            # The binary Q policy is itself the stop gate.  Apply its decision
-            # immediately: smoothing would turn STOP into a gradual slowdown,
-            # and risk_count can be zero for a stationary pedestrian whose
-            # proximity still blocks the parking corridor.
-            self.previous_action = action.copy()
-        elif int(risk["risk_count"]) == 0:
-            # A residual policy must be exactly neutral when the nominal path
-            # has no predicted dynamic conflict.
-            action[:] = (1.0, 0.0)
-            self.previous_action = action.copy()
-        else:
-            action = (0.60 * self.previous_action + 0.40 * action).astype(np.float32)
-            self.previous_action = action.copy()
-
         speed_scale = float(np.clip(action[0], 0.0, 1.0))
-        q_stop_gate = bool(
-            str(policy_name) == "qlearning" and speed_scale < 0.02
-        )
-        residual = float(np.clip(action[1], -1.0, 1.0)) * self.steer_residual_limit
+        q_stop_gate = bool(speed_scale < 0.02)
+        residual = 0.0
         adjusted["steer"] = float(np.clip(float(command.get("steer", 0.0)) + residual, -1.0, 1.0))
         adjusted["throttle"] = float(np.clip(float(command.get("throttle", 0.0)) * speed_scale, 0.0, 1.0))
         planned_speed = max(0.0, float(command.get("planned_speed_kmh", 0.0)))
@@ -577,14 +466,7 @@ class DynamicAvoidanceController(object):
                 float(command.get("brake", 0.0)),
                 min(0.72, 0.15 + 0.12 * overspeed + 0.35 * (1.0 - speed_scale)),
             )
-        if emergency:
-            adjusted["throttle"] = 0.0
-            adjusted["brake"] = max(
-                1.0 if pedestrian_hard_stop else 0.82,
-                float(command.get("brake", 0.0)),
-            )
-            adjusted["steer"] = float(command.get("steer", 0.0))
-        elif q_stop_gate:
+        if q_stop_gate:
             # STOP is a gate, not a low speed request.  Hold the vehicle with
             # a full brake even when it is already moving very slowly.
             adjusted["throttle"] = 0.0
@@ -594,57 +476,22 @@ class DynamicAvoidanceController(object):
             )
             adjusted["steer"] = float(command.get("steer", 0.0))
 
-        if pedestrian_hard_stop:
-            hazard = pedestrian_hazards[0]
-            status = "DYN PEDESTRIAN STOP id={} gap={:.1f}m".format(
-                hazard["object_id"],
-                hazard["longitudinal_clearance_m"],
-            )
-        elif emergency:
-            status = "DYN EMERGENCY STOP ttc={:.1f}s".format(ttc)
-        elif str(policy_name) == "qlearning" and speed_scale < 0.02:
+        if not valid_q_action:
+            status = "DYN qlearning FAIL-CLOSED"
+        elif q_stop_gate:
             status = "DYN qlearning STOP ttc={}".format(
                 "{:.1f}s".format(ttc) if math.isfinite(ttc) else "n/a"
             )
-        elif math.isfinite(ttc) and speed_scale < 0.98:
-            status = "DYN {} slow={:.0f}% ttc={:.1f}s".format(
-                policy_name, 100.0 * speed_scale, ttc
-            )
         else:
-            status = "DYN {} clear tracks={}".format(policy_name, len(tracks))
-        if (
-            not self.safety_shield_enabled
-            and (pedestrian_hazard_detected or ttc_hazard_detected)
-        ):
-            status = "{} SHIELD-OFF".format(status)
+            status = "DYN qlearning normal tracks={}".format(len(tracks))
         adjusted["status"] = "{} | {}".format(command.get("status", "AUTO"), status)
         info = {
-            "policy": str(policy_name),
-            "safety_shield_enabled": bool(self.safety_shield_enabled),
+            "policy": "qlearning",
+            "policy_action_valid": bool(valid_q_action),
+            "policy_fail_closed": bool(not valid_q_action),
             "speed_scale": speed_scale,
             "q_stop_gate": bool(q_stop_gate),
             "steer_residual": residual,
-            "emergency_stop": bool(emergency),
-            "pedestrian_hard_stop": bool(pedestrian_hard_stop),
-            "pedestrian_hazard_detected": bool(
-                pedestrian_hazard_detected
-            ),
-            "ttc_hazard_detected": bool(ttc_hazard_detected),
-            "safety_reason": (
-                "pedestrian-proximity"
-                if pedestrian_hard_stop
-                else "ttc"
-                if emergency
-                else ""
-            ),
-            "safety_hazard_reason": (
-                "pedestrian-proximity"
-                if pedestrian_hazard_detected
-                else "ttc"
-                if ttc_hazard_detected
-                else ""
-            ),
-            "pedestrian_hazards": pedestrian_hazards,
             "track_count": len(tracks),
             "min_ttc_s": ttc,
             "nearest_clearance_m": float(risk["nearest_clearance_m"]),

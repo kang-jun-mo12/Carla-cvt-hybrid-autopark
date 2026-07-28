@@ -19,9 +19,11 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 
 > `94/94`는 CVT가 목표 슬롯을 검출해 planner가 실제로 호출된 경우만 본 진단 수치입니다. 공식 end-to-end TSR은 검출 실패 2회를 포함한 `94/96`입니다.
 
+> 이 96회 결과는 고정 주차 차량이 있는 기본 자동주차 시험입니다. 이동·정지 보행자에 대한 Q-learning 정지 성능을 측정한 결과는 아니므로 동적 장애물 성능과 혼동하면 안 됩니다.
+
 ![실제 Model 5 라이브 추론 화면](docs/assets/live_cvt_semantic_lidar_inference.png)
 
-위 이미지는 저장된 실제 라이브 추론 snapshot입니다. 상단은 동기화된 전·후·좌·우 RGB 입력이고, 하단은 ego 중심 Prediction BEV입니다. 초록 폴리곤은 빈 주차 슬롯, 빨강은 차량, 주황 점은 semantic LiDAR가 확인한 차량 표면입니다.
+위 이미지는 저장된 실제 라이브 추론 snapshot입니다. 상단은 동기화된 전·후·좌·우 RGB 입력이고, 하단은 ego 중심 Prediction BEV입니다. 초록 폴리곤은 빈 주차 슬롯, 빨강은 CVT가 검출한 차량입니다. 현재 LiDAR 화면 오버레이는 보행자만 자홍색으로 표시하며 LiDAR 차량 점은 별도로 그리지 않습니다.
 
 ## 실제 추론 데모 영상
 
@@ -39,11 +41,10 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 ## 주요 기능
 
 - 4카메라 CAA-grid CVT 주차 슬롯·차량 인식
-- 실행 중 `1/2/3/4/5` 키로 체크포인트 즉시 전환
-- Model 5 전체 날씨 통합 체크포인트 지원
+- Model 5 전체 날씨 통합 체크포인트로 고정된 라이브 추론
 - 128채널 CARLA semantic LiDAR 동기화
-- 정적 구조물·차량·보행자·동적 객체를 구분한 LiDAR BEV 표시
-- CVT 차량 폴리곤과 LiDAR 실측 차량 표면·비차량 장애물을 결합한 경로 계획
+- CVT 차량 폴리곤은 그대로 표시하고 LiDAR 화면 오버레이는 보행자만 표시
+- LiDAR 정적·차량 점유는 경로 계획 내부 계층으로만 사용
 - LiDAR 점유에 따른 빈 슬롯 재판정
 - BEV의 초록색 빈 슬롯을 클릭해 목표 선택
 - Tesla Model 3 물리 제원 기반 Hybrid A* 경로 생성
@@ -53,8 +54,9 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 - 곡률·기어·가속·감속을 반영한 시간 매개화 trajectory
 - 종단 `TRACK → INSERT → ALIGN → STOP` 제어
 - Semantic LiDAR actor ID를 이용한 보행자 프레임 간 추적과 이동 방향·속도 추정
-- 0/0.5/1/2초 등속도 보행자 궤적과 TTC 위험을 BEV에 표시
+- 0/0.5/1/2초 등속도 보행자 궤적과 TTC 값을 BEV에 표시
 - `17,280 상태 × 2 행동(normal/stop)` tabular Q-learning 정지 게이트
+- 동적 장애물 정책은 Q-learning만 사용하며 다른 정책으로 전환하지 않음
 - Q-learning `stop` 선택 시 평활화 없이 `throttle=0`, `brake=1.0` 적용
 - 실행 중 CARLA 날씨 변경과 이동·정지 보행자 및 정적 객체 생성·삭제
 - 4카메라, CVT BEV, LiDAR 객체, 경로 및 제어 로그 저장
@@ -85,7 +87,6 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 ├─ checkpoints/                      # 설정 파일과 가중치 배치 안내
 ├─ start_latest.ps1                  # 권장: Model 5 실행
 ├─ start_model5.ps1
-├─ start_model4.ps1
 ├─ run_caa_grid_cvt_parking_inference.ps1
 ├─ run_paper_benchmark.ps1           # 논문식 96/384회 자동 평가
 ├─ run_carla_python370.ps1
@@ -93,17 +94,13 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 └─ requirements-worker.txt
 ```
 
-## 모델 슬롯
+## 고정 배포 모델
 
-| 키 | 모델 | 체크포인트 디렉터리 |
-|---:|---|---|
-| `1` | V2L base | `caa_grid_cvt_parking_v2l_pretrained_ubuntu` |
-| `2` | ResNet Stage 2 | `caa_grid_cvt_parking_v2l_resnet_decoder_ubuntu` |
-| `3` | ResNet + polygon GIoU | `caa_grid_cvt_parking_v2l_resnet_polygiou_fixed_ubuntu` |
-| `4` | New-data Stage 3 | `caa_grid_cvt_parking_v2l_resnet_polygiou_newdata_ext4_ubuntu` |
-| `5` | Full-weather Stage 3 | `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719` |
+| 모델 | 체크포인트 디렉터리 |
+|---|---|
+| Model 5 Full-weather Stage 3 | `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719` |
 
-`start_latest.ps1`과 `start_model5.ps1`은 Model 5로 시작합니다. 실행 중 다른 슬롯 키를 누르면 해당 체크포인트를 워커가 다시 로드합니다.
+`start_latest.ps1`, `start_model5.ps1`, 라이브 추론기와 CVT 워커는 모두 이 Model 5 체크포인트만 사용합니다.
 
 ## 데이터 수집과 라벨 생성
 
@@ -137,7 +134,7 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 
 ![실제 학습 샘플: 4개 RGB와 LiDAR BEV](docs/assets/training_sample_4cam_lidar_bev.png)
 
-위 이미지는 실제 수집 sample을 읽어 만든 검수 화면입니다. Model 5 신경망에는 4개 RGB만 입력되며, 가운데 아래 LiDAR BEV는 센서 정합과 장애물 라벨을 사람이 확인하기 위한 시각화입니다. 라이브 시스템에서도 semantic LiDAR는 CVT 입력이 아니라 별도의 점유·안전 계층으로 사용됩니다.
+위 이미지는 실제 수집 sample을 읽어 만든 검수 화면입니다. Model 5 신경망에는 4개 RGB만 입력되며, 가운데 아래 LiDAR BEV는 센서 정합과 장애물 라벨을 사람이 확인하기 위한 시각화입니다. 라이브 시스템에서도 semantic LiDAR는 CVT 입력이 아니라 별도의 점유·보행자 추적 계층으로 사용됩니다.
 
 ### 최종 데이터셋 구성
 
@@ -160,25 +157,30 @@ flowchart LR
     C --> D["BEV tokens<br/>16×16×264"]
     D --> E["Segmentation·Center·Polygon heads"]
     E --> F["주차 슬롯·차량 후처리<br/>빈 슬롯 판정"]
-    G["128채널 Semantic LiDAR"] --> H["비차량 장애물<br/>점유 계층"]
+    G["128채널 Semantic LiDAR"] --> H["정적·차량·비차량<br/>내부 점유 계층"]
     F --> I["CVT + LiDAR 융합"]
     H --> I
     I --> J["Hybrid A* + Reeds-Shepp"]
     J --> K["속도 궤적 + 폐루프 추종"]
-    K --> L["CARLA VehicleControl"]
+    G --> M["보행자 추적<br/>위치·속도·TTC"]
+    M --> N["17,280-state Q-table<br/>normal / stop"]
+    K --> O["Q stop gate"]
+    N --> O
+    O --> L["CARLA VehicleControl"]
 ```
 
-CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경망 입력이 아니라 CVT 후처리 결과와 결합되는 별도 안전·점유 계층이며, CVT 차량 폴리곤의 경계를 실측 표면으로 보강하고 보행자와 정적·동적 비차량 장애물을 경로 계획에 반영합니다.
+CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경망 입력이 아닙니다. 정적·차량·비차량 점유는 경로 계획 내부에서 사용하고, 화면에는 보행자 계층만 표시합니다. 보행자 트랙은 별도로 Q-learning 상태로 변환되어 기존 주차 제어를 통과시키거나 정지시킵니다.
 
 ### 실제 추론과 주차 동작
 
 1. 사용자가 `R`을 누르면 차량을 잠시 정지시키고 동일 frame의 4개 RGB와 semantic LiDAR를 확보합니다.
 2. Python 3.11 CUDA worker가 RGB를 정규화해 Model 5를 실행하고, segmentation/center/polygon 출력을 metric ego-BEV의 주차 슬롯과 차량 폴리곤으로 decode합니다.
-3. 라이브 프로세스가 LiDAR 점유와 CVT 결과를 융합합니다. 차량 표면은 LiDAR로 보강하고, 보행자·구조물·동적 물체가 겹친 슬롯은 선택 불가로 바꿉니다.
+3. 라이브 프로세스가 내부 LiDAR 점유와 CVT 결과를 융합하고, 장애물이 겹친 슬롯은 선택 불가로 바꿉니다. 화면에서는 CVT 차량과 LiDAR 보행자만 각각 구분해 표시합니다.
 4. 사용자가 초록 슬롯을 클릭하면 목표 pose와 진입 edge를 정하고, Tesla Model 3의 wheelbase·track·조향 한계를 반영한 Hybrid A* 후보를 탐색합니다.
 5. analytic expansion/Reeds–Shepp 연결, 충돌 검사, 주차장 경계 guard와 terminal reverse docking으로 후보를 검증합니다. 쉬운 장면은 빠르게 끝내고, far/경계 장면만 단계적 recovery를 사용합니다.
 6. 최종 경로를 기어·곡률에 따라 시간 매개화하고, 매 CARLA tick 현재 ego pose로 다시 투영해 Pure Pursuit와 조향 feed-forward로 추종합니다.
-7. `TRACK → INSERT → ALIGN → STOP` 상태를 지나 목표 슬롯 기준 횡·종·yaw 오차가 모두 허용치에 들면 주차를 종료합니다.
+7. 매 LiDAR 프레임에서 보행자 위치·속도·TTC를 포함한 상태를 이산화하고 Q-table의 `normal` 또는 `stop`을 greedy하게 선택합니다. `normal`은 기존 주차 제어를 유지하고 `stop`은 즉시 `throttle=0`, `brake=1.0`을 적용합니다.
+8. `TRACK → INSERT → ALIGN → STOP` 상태를 지나 목표 슬롯 기준 횡·종·yaw 오차가 모두 허용치에 들면 주차를 종료합니다.
 
 ![실제 8채널 BEV Hybrid A* 경로 생성 결과](docs/assets/hybrid_astar_parking_path.png)
 
@@ -202,7 +204,7 @@ CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경
 | Polygon decoder | 264채널 ResNet decoder, 3 blocks |
 | 학습 파라미터 | `126,517,115`개, 약 `126.5M` |
 
-Polygon head의 15개 채널은 objectness 1개, class 2개, 네 꼭짓점 offset 8개, 꼭짓점 visibility 4개로 구성됩니다. 현재 Model 5 체크포인트는 2클래스 모델입니다. 코드와 smoke test는 보행자를 포함한 3클래스 스키마 및 구형 체크포인트 전환을 지원하지만, 라이브 보행자 장애물 처리는 현재 semantic LiDAR 계층이 담당합니다.
+Polygon head의 15개 채널은 objectness 1개, class 2개, 네 꼭짓점 offset 8개, 꼭짓점 visibility 4개로 구성됩니다. 현재 라이브 추론은 `parking`, `vehicle` 2클래스 Model 5 체크포인트만 사용하고, 보행자는 semantic LiDAR와 Q-learning 계층이 담당합니다.
 
 ## 학습 방법과 설정
 
@@ -244,18 +246,6 @@ python scripts/train_caa_grid_cvt_parking.py \
 ```
 
 학습은 `last.pt`에서 optimizer와 OneCycle scheduler 상태까지 복원할 수 있게 구현했습니다. 이번 최종 run은 epoch 19 체크포인트에서 재개해 epoch 22 validation에서 `0.04349132139339215`로 새 `best.pt`를 저장했습니다. 이후 epoch 23 초반에 중단되었지만 validation을 끝낸 더 나은 체크포인트가 아니므로 공개 추론기는 epoch 22 `best.pt`를 사용합니다.
-
-### 모델 발전 및 체크포인트 결과
-
-| 슬롯 | 핵심 변경 | 학습/검증 샘플 | Best epoch | 저장된 `val_loss` |
-|---:|---|---:|---:|---:|
-| 1 | EfficientNet-V2-L 기본 decoder, Stage 2 | 3,519 / 885 | 39 | 0.112790 |
-| 2 | 3-block ResNet polygon decoder, Stage 2 | 3,519 / 885 | 19 | 0.134236 |
-| 3 | Polygon GIoU·visibility를 포함한 Stage 3 | 3,519 / 885 | 40 | 0.117928 |
-| 4 | 확장 데이터셋 Stage 3 | 8,448 / 2,198 | 34 | 0.087127 |
-| 5 | 전체 날씨 통합·균형 검증 Stage 3 | 51,376 / 2,160 | 22 | **0.043491** |
-
-슬롯별 데이터셋과 활성화된 loss 항목이 다르므로 위 `val_loss`를 동일 벤치마크의 순위처럼 직접 비교하면 안 됩니다. 이 표는 모델의 발전 과정과 각 체크포인트에 저장된 최적화 상태를 보여주기 위한 것입니다.
 
 ## 성능 및 검증 결과
 
@@ -375,7 +365,7 @@ val_loss  0.04349132139339215
 backbone  efficientnet_v2_l
 ```
 
-가중치는 Git LFS 또는 GitHub Release asset으로 별도 배포하십시오. 자세한 슬롯별 경로는 [checkpoints/README.md](checkpoints/README.md)를 참고하십시오.
+가중치는 Git LFS 또는 GitHub Release asset으로 별도 배포하십시오. Model 5와 Q-table 배치 경로는 [checkpoints/README.md](checkpoints/README.md)를 참고하십시오.
 
 ## 실행 환경
 
@@ -420,51 +410,13 @@ CARLA 서버를 `Town05`로 먼저 실행한 뒤 권장 최신 모델을 시작�
 powershell.exe -ExecutionPolicy Bypass -File .\start_latest.ps1
 ```
 
-Model 4로 시작하려면:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\start_model4.ps1
-```
-
 추가 추론 옵션은 실행기에 그대로 전달할 수 있습니다.
 
 ```powershell
 .\start_latest.ps1 --no-load-world --hybrid-path-time-ms 30000
 ```
 
-Q-learning 정지 게이트를 시작부터 선택하고, 별도 규칙 안전 실드 없이 Q-table의 결정만 확인하려면 다음과 같이 실행합니다.
-
-```powershell
-.\start_latest.ps1 `
-  --dynamic-policy-mode qlearning `
-  --no-dynamic-safety-shield
-```
-
-기본 Q 체크포인트는 `checkpoints/dynamic_avoidance_qlearning_stop_gate/best.npz`입니다. 실행 중 `Q` 키로 사용 가능한 `SAC → Q-learning → rule` 정책을 순환할 수 있습니다.
-
-## 고정 폐루프 벤치마크
-
-논문식 16개 슬롯 × 6개 초기 자세는 별도 비대화형 실행기로 평가합니다. 로컬 경로를 자동 탐색하며, 기본 위치가 아닌 경우에만 환경 변수를 지정합니다.
-
-```powershell
-$env:CARLA_ROOT = 'D:\CARLA_0.9.15'
-$env:CARLA_PYTHON_EXE = 'D:\CARLA_0.9.15\.python370\python.exe'
-$env:CVT_WORKER_PYTHON = 'D:\venvs\cvt311\Scripts\python.exe'
-
-powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
-  --manifest-only
-```
-
-Model 5의 96개 `ClearNoon` 평가:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
-  -StartCarla -WeatherSet core -Repeats 1
-```
-
-`--weather-set ood`는 Dino-Diffusion 논문과 같은 `Same/Mild/Large` 날씨값에서 288개 에피소드를 실행합니다. 최종 체크포인트 안정성 확인은 `--repeats 4 --weather-set core`로 384개 에피소드를 실행합니다. GPU 메모리를 많이 사용하는 학습과 동시에 실행하지 마십시오.
-
-각 에피소드의 목표 슬롯, 초기 자세, seed, 충돌, timeout, 최종 오차와 시간은 `benchmark_episodes.csv`에 저장되고 `benchmark_summary.json`이 자동 생성됩니다.
+동적 장애물 정책은 항상 Q-learning 정지 게이트이며 별도 TTC·근접 보행자 안전 실드는 없습니다. TTC와 최근접 거리는 Q 상태 계산 및 HUD·로그 표시용으로만 쓰이고 제어 명령을 직접 덮어쓰지 않습니다. 기본 Q 체크포인트는 `checkpoints/dynamic_avoidance_qlearning_stop_gate/best.npz`입니다. 체크포인트가 없거나 Q 액션 형식이 잘못되면 다른 정책으로 대체하지 않고 브레이크 1.0의 fail-closed 정지를 적용합니다.
 
 ## 조작
 
@@ -472,8 +424,6 @@ Pygame 추론 창:
 
 - `R`: 차량을 정지시키고 CVT + LiDAR 동기 추론
 - BEV의 초록색 슬롯 클릭: 선택 슬롯 자동주차 시작
-- `1`~`5`: 모델 슬롯 변경
-- `Q`: SAC / Q-learning / TTC 규칙 정책 순환
 - `L`: semantic LiDAR 켜기/끄기
 - `P`: 스냅샷 저장
 - `C` / `Shift+C`: 다음/이전 날씨 프리셋
@@ -515,7 +465,7 @@ Top-down 창 마우스 조작:
 
 추론 로그에는 현재 모델, 날씨, CVT 검출 수, LiDAR 프레임·객체/셀 수·분류별 점 수·차단 슬롯 수와 제어 상태가 기록됩니다. `parking_benchmark_episodes.csv`에는 선택한 목표 좌표, 최종 오차, 충돌, timeout, AIT와 planner 시간이 에피소드별로 기록됩니다.
 
-`autopark_control_log.csv`에는 `dynamic_q_state`, `dynamic_q_action`, `dynamic_q_value`, `dynamic_speed_scale`, safety-shield 상태가 추가로 기록됩니다. `dynamic_obstacle_log.csv`에는 LiDAR가 추정한 보행자 위치·속도·진행 방향과 semantic-tag 보정 결과가 저장됩니다.
+`autopark_control_log.csv`에는 `dynamic_q_state`, `dynamic_q_action`, `dynamic_q_value`, `dynamic_speed_scale`, `dynamic_q_stop_gate`, `dynamic_q_fail_closed`가 추가로 기록됩니다. `dynamic_obstacle_log.csv`에는 LiDAR가 추정한 보행자 위치·속도·진행 방향과 semantic-tag 보정 결과가 저장됩니다.
 
 벤치마크 실행 결과를 다시 집계하려면:
 
@@ -535,14 +485,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `
   "& '.\run_carla_python370.ps1' -PythonArgs @('-m','unittest','discover','-s','tests','-v')"
 ```
 
-CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
-
-```powershell
-.\.venv-train311\Scripts\python.exe `
-  -m tests.test_cvt_three_class_schema
-```
-
-2026-07-28 기준 라이브·플래너·벤치마크 테스트 78개와 동적 추적·Q-learning·SAC 테스트 20개, 총 **98개**가 통과했습니다. Torch가 필요한 테스트는 Python 3.11 학습 환경에서 분리해 실행합니다.
+2026-07-28 Model 5·Q-learning 단일 추론 기준으로 라이브·플래너·벤치마크 테스트 79개와 동적 추적·Q-learning 테스트 18개, 총 **97개**가 통과했습니다.
 
 ## 문서
 

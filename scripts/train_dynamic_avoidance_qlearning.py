@@ -20,7 +20,7 @@ from dynamic_avoidance_qlearning import (
     initialize_stop_gate_q_prior,
     stop_gate_hazard,
 )
-from dynamic_avoidance_training_env import DynamicParkingResidualEnv
+from dynamic_avoidance_training_env import DynamicParkingQEnv
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -131,7 +131,7 @@ def expert_prefill(policy, env, steps, learning_rate, discount, args):
 
 
 def environment_for_args(args, seed):
-    return DynamicParkingResidualEnv(
+    return DynamicParkingQEnv(
         seed=int(seed),
         max_steps=300,
         obstacle_classes=(

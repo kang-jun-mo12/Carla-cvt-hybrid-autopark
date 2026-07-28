@@ -73,47 +73,16 @@ except ImportError:
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
-DEFAULT_CHECKPOINT_1 = os.path.join(
-    ROOT,
-    "checkpoints",
-    "caa_grid_cvt_parking_v2l_pretrained_ubuntu",
-    "best.pt",
-)
-DEFAULT_CHECKPOINT_2 = os.path.join(
-    ROOT,
-    "checkpoints",
-    "caa_grid_cvt_parking_v2l_resnet_decoder_ubuntu",
-    "best.pt",
-)
-DEFAULT_CHECKPOINT_3 = os.path.join(
-    ROOT,
-    "checkpoints",
-    "caa_grid_cvt_parking_v2l_resnet_polygiou_fixed_ubuntu",
-    "best.pt",
-)
-DEFAULT_CHECKPOINT_4 = os.path.join(
-    ROOT,
-    "checkpoints",
-    "caa_grid_cvt_parking_v2l_resnet_polygiou_newdata_ext4_ubuntu",
-    "best.pt",
-)
-DEFAULT_CHECKPOINT_5 = os.path.join(
+DEFAULT_MODEL5_CHECKPOINT = os.path.join(
     ROOT,
     "checkpoints",
     "caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719",
     "best.pt",
 )
-DEFAULT_CHECKPOINT = DEFAULT_CHECKPOINT_4
+MODEL5_LABEL = "5:v2l-fullweather-stage3"
+DYNAMIC_POLICY_NAME = "qlearning"
 DEFAULT_WORKER_PORT = 47673
 DEFAULT_AUTHKEY = b"caa-grid-cvt"
-DEFAULT_DYNAMIC_POLICY_PORT = 47675
-DEFAULT_DYNAMIC_POLICY_AUTHKEY = b"caa-grid-cvt-dynamic"
-DEFAULT_DYNAMIC_POLICY_CHECKPOINT = os.path.join(
-    ROOT,
-    "checkpoints",
-    "dynamic_avoidance_sac",
-    "actor.ts",
-)
 DEFAULT_DYNAMIC_Q_CHECKPOINT = os.path.join(
     ROOT,
     "checkpoints",
@@ -123,13 +92,6 @@ DEFAULT_DYNAMIC_Q_CHECKPOINT = os.path.join(
 MOVING_PEDESTRIAN_SPEED_MPS = 1.25
 MOVING_PEDESTRIAN_PATROL_HALF_RANGE_M = 2.0
 CAMERAS = ("front", "rear", "left", "right")
-MODEL_SLOT_LABELS = {
-    "1": "v2l-base",
-    "2": "v2l-resnet-stage2",
-    "3": "v2l-resnet-stage3",
-    "4": "v2l-newdata-stage3",
-    "5": "v2l-fullweather-stage3",
-}
 BEV_CFG = {
     "x_min": -10.0,
     "x_max": 10.0,
@@ -189,12 +151,6 @@ def parse_args():
     parser.add_argument("--town", default="Town05")
     parser.add_argument("--no-load-world", action="store_true")
     parser.add_argument("--fps", type=int, default=20)
-    parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
-    parser.add_argument("--checkpoint-1", default=DEFAULT_CHECKPOINT_1)
-    parser.add_argument("--checkpoint-2", default=DEFAULT_CHECKPOINT_2)
-    parser.add_argument("--checkpoint-3", default=DEFAULT_CHECKPOINT_3)
-    parser.add_argument("--checkpoint-4", default=DEFAULT_CHECKPOINT_4)
-    parser.add_argument("--checkpoint-5", default=DEFAULT_CHECKPOINT_5)
     parser.add_argument("--worker-mode", choices=("wsl", "windows"), default="wsl")
     parser.add_argument("--wsl-distro", default="Ubuntu-24.04")
     parser.add_argument("--wsl-user", default="root")
@@ -260,59 +216,10 @@ def parse_args():
         help="Disable per-frame semantic-LiDAR dynamic obstacle avoidance.",
     )
     parser.add_argument("--dynamic-track-max-age-s", type=float, default=0.45)
-    parser.add_argument("--dynamic-slow-ttc-s", type=float, default=3.0)
-    parser.add_argument("--dynamic-emergency-ttc-s", type=float, default=1.15)
     parser.add_argument("--dynamic-clearance-m", type=float, default=0.65)
-    parser.add_argument(
-        "--dynamic-pedestrian-hard-stop-distance-m",
-        type=float,
-        default=2.5,
-    )
-    parser.add_argument("--dynamic-steer-residual-limit", type=float, default=0.18)
-    parser.add_argument(
-        "--no-dynamic-safety-shield",
-        action="store_true",
-        help=(
-            "EXPERIMENTAL: apply the learned dynamic policy without the "
-            "TTC/pedestrian hard-stop override. CARLA collision abort remains enabled."
-        ),
-    )
-    parser.add_argument(
-        "--dynamic-policy-mode",
-        choices=("auto", "rule", "sac", "qlearning"),
-        default="auto",
-    )
-    parser.add_argument(
-        "--dynamic-policy-checkpoint",
-        default=DEFAULT_DYNAMIC_POLICY_CHECKPOINT,
-    )
     parser.add_argument(
         "--dynamic-q-checkpoint",
         default=DEFAULT_DYNAMIC_Q_CHECKPOINT,
-    )
-    parser.add_argument(
-        "--dynamic-policy-python",
-        default=os.path.join(ROOT, ".venv-train311", "Scripts", "python.exe"),
-    )
-    parser.add_argument("--dynamic-policy-host", default="127.0.0.1")
-    parser.add_argument("--dynamic-policy-bind-host", default="127.0.0.1")
-    parser.add_argument("--dynamic-policy-port", type=int, default=DEFAULT_DYNAMIC_POLICY_PORT)
-    parser.add_argument("--dynamic-policy-device", default="cpu")
-    parser.add_argument("--dynamic-policy-reconnect-s", type=float, default=1.0)
-    parser.add_argument(
-        "--dynamic-policy-authkey",
-        default=DEFAULT_DYNAMIC_POLICY_AUTHKEY.decode("ascii"),
-    )
-    parser.add_argument("--no-auto-start-dynamic-policy-worker", action="store_true")
-    parser.add_argument(
-        "--dynamic-policy-fail-closed",
-        dest="dynamic_policy_fail_closed",
-        action="store_true",
-    )
-    parser.add_argument(
-        "--no-dynamic-policy-fail-closed",
-        dest="dynamic_policy_fail_closed",
-        action="store_false",
     )
     parser.add_argument("--no-hybrid-path", action="store_true")
     parser.add_argument(
@@ -368,7 +275,6 @@ def parse_args():
     parser.set_defaults(
         no_seg_fallback=True,
         no_seg_refine=True,
-        dynamic_policy_fail_closed=True,
     )
     return parser.parse_args()
 
@@ -400,73 +306,11 @@ def checkpoint_for_worker(args, checkpoint):
     return checkpoint
 
 
-def model_presets_from_args(args):
-    return {
-        "1": {
-            "label": MODEL_SLOT_LABELS["1"],
-            "checkpoint": abs_checkpoint_path(args.checkpoint_1),
-        },
-        "2": {
-            "label": MODEL_SLOT_LABELS["2"],
-            "checkpoint": abs_checkpoint_path(args.checkpoint_2),
-        },
-        "3": {
-            "label": MODEL_SLOT_LABELS["3"],
-            "checkpoint": abs_checkpoint_path(args.checkpoint_3),
-        },
-        "4": {
-            "label": MODEL_SLOT_LABELS["4"],
-            "checkpoint": abs_checkpoint_path(args.checkpoint_4),
-        },
-        "5": {
-            "label": MODEL_SLOT_LABELS["5"],
-            "checkpoint": abs_checkpoint_path(args.checkpoint_5),
-        },
-    }
-
-
-def model_slot_for_checkpoint(checkpoint, presets):
-    checkpoint = os.path.normcase(os.path.abspath(checkpoint))
-    for slot, info in presets.items():
-        if checkpoint == os.path.normcase(os.path.abspath(info["checkpoint"])):
-            return slot
-    return "?"
-
-
-def format_model_label(slot, presets):
-    info = presets.get(str(slot))
-    if info is None:
-        return "custom"
-    return "{}:{}".format(slot, info["label"])
-
-
-def load_worker_model(conn, args, presets, slot):
-    slot = str(slot)
-    if slot not in presets:
-        raise ValueError("unknown model slot {}".format(slot))
-    info = presets[slot]
-    checkpoint = abs_checkpoint_path(info["checkpoint"])
-    if not os.path.exists(checkpoint):
-        raise FileNotFoundError("model {} checkpoint not found: {}".format(slot, checkpoint))
-    conn.send(
-        {
-            "cmd": "load",
-            "slot": slot,
-            "label": info["label"],
-            "checkpoint": checkpoint_for_worker(args, checkpoint),
-        }
-    )
-    reply = conn.recv()
-    if not reply.get("ok"):
-        raise RuntimeError(reply.get("error", reply))
-    return reply
-
-
 def start_worker(args):
     if args.no_auto_start_worker:
         return None
     script = os.path.join(ROOT, "scripts", "caa_grid_cvt_parking_inference_worker.py")
-    checkpoint = abs_checkpoint_path(args.checkpoint)
+    checkpoint = abs_checkpoint_path(DEFAULT_MODEL5_CHECKPOINT)
     if not os.path.exists(checkpoint):
         raise FileNotFoundError("checkpoint not found: {}".format(checkpoint))
     if not os.path.isdir(args.log_dir):
@@ -604,128 +448,14 @@ def connect_worker(args, timeout_s=120.0):
     raise RuntimeError("failed to connect worker: {}".format(last_error))
 
 
-def connect_dynamic_policy_once(args):
-    connection = Client(
-        (args.dynamic_policy_host, args.dynamic_policy_port),
-        authkey=args.dynamic_policy_authkey.encode("utf-8"),
-    )
-    try:
-        connection.send({"cmd": "ping"})
-        reply = connection.recv()
-        if not reply.get("ok"):
-            raise RuntimeError(reply)
-        return connection, reply
-    except Exception:
-        connection.close()
-        raise
-
-
-def start_dynamic_policy_worker(args):
-    requested = str(args.dynamic_policy_mode)
-    checkpoint = abs_checkpoint_path(args.dynamic_policy_checkpoint)
-    if (
-        args.no_dynamic_avoidance
-        or args.no_lidar_static
-        or requested in ("rule", "qlearning")
-    ):
-        return None, None, requested if requested in ("rule", "qlearning") else "rule"
-    if not os.path.isfile(checkpoint):
-        if requested == "auto":
-            print(
-                "[dynamic-policy] no trained checkpoint at {}; using rule policy".format(
-                    checkpoint
-                ),
-                flush=True,
-            )
-            return None, None, "rule"
-        raise FileNotFoundError(
-            "dynamic SAC checkpoint not found: {}".format(checkpoint)
-        )
-
-    proc = None
-    if not args.no_auto_start_dynamic_policy_worker:
-        script = os.path.join(ROOT, "scripts", "dynamic_avoidance_policy_worker.py")
-        if not os.path.isfile(args.dynamic_policy_python):
-            raise FileNotFoundError(
-                "dynamic policy Python not found: {}".format(
-                    args.dynamic_policy_python
-                )
-            )
-        if not os.path.isdir(args.log_dir):
-            os.makedirs(args.log_dir)
-        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = os.path.join(
-            args.log_dir,
-            "dynamic_policy_worker_{}.out.log".format(stamp),
-        )
-        err_path = os.path.join(
-            args.log_dir,
-            "dynamic_policy_worker_{}.err.log".format(stamp),
-        )
-        command = [
-            args.dynamic_policy_python,
-            script,
-            "--checkpoint",
-            checkpoint,
-            "--host",
-            args.dynamic_policy_bind_host,
-            "--port",
-            str(args.dynamic_policy_port),
-            "--authkey",
-            args.dynamic_policy_authkey,
-            "--device",
-            args.dynamic_policy_device,
-        ]
-        out = open(out_path, "w")
-        err = open(err_path, "w")
-        proc = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=err)
-        print(
-            "[dynamic-policy] worker started pid={} stdout={} stderr={}".format(
-                proc.pid, out_path, err_path
-            ),
-            flush=True,
-        )
-
-    deadline = time.time() + 45.0
-    last_error = None
-    while time.time() < deadline:
-        try:
-            connection, reply = connect_dynamic_policy_once(args)
-            print("[dynamic-policy] connected: {}".format(reply), flush=True)
-            return proc, connection, "sac"
-        except Exception as exc:
-            last_error = exc
-            time.sleep(0.5)
-    if proc is not None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    if requested == "auto":
-        print(
-            "[dynamic-policy-warning] SAC worker unavailable ({}); using rule policy".format(
-                last_error
-            ),
-            flush=True,
-        )
-        return None, None, "rule"
-    raise RuntimeError("failed to connect dynamic policy worker: {}".format(last_error))
-
-
 def load_dynamic_q_policy(args):
     checkpoint = abs_checkpoint_path(args.dynamic_q_checkpoint)
     if not os.path.isfile(checkpoint):
-        if str(args.dynamic_policy_mode) == "qlearning":
-            raise FileNotFoundError(
-                "dynamic Q-learning checkpoint not found: {}".format(
-                    checkpoint
-                )
+        raise FileNotFoundError(
+            "dynamic Q-learning checkpoint not found: {}".format(
+                checkpoint
             )
-        print(
-            "[dynamic-q] checkpoint unavailable: {}".format(checkpoint),
-            flush=True,
         )
-        return None, {}
     policy, metadata = TabularQPolicy.load(checkpoint)
     print(
         "[dynamic-q] loaded checkpoint={} step={} success={} collision={}".format(
@@ -737,21 +467,6 @@ def load_dynamic_q_policy(args):
         flush=True,
     )
     return policy, metadata
-
-
-def dynamic_policy_action(connection, dynamic_state, command, speed_kmh):
-    if connection is None:
-        return None
-    observation, _ = build_policy_observation(
-        dynamic_state,
-        command,
-        speed_kmh,
-    )
-    connection.send({"cmd": "predict", "observation": observation})
-    reply = connection.recv()
-    if not reply.get("ok"):
-        raise RuntimeError(reply.get("error", reply))
-    return np.asarray(reply.get("action"), dtype=np.float32)
 
 
 def manual_control(vehicle, control, keys):
@@ -2510,29 +2225,12 @@ def show_topdown_window(buffer, vehicle, control, weather_name, pedestrian_state
 
 def main():
     args = parse_args()
-    model_presets = model_presets_from_args(args)
-    current_model_slot = model_slot_for_checkpoint(args.checkpoint, model_presets)
-    current_model_label = format_model_label(current_model_slot, model_presets)
+    current_model_label = MODEL5_LABEL
     worker_proc = start_worker(args)
     conn, worker_status = connect_worker(args)
     current_model_epoch = worker_status.get("epoch")
-    (
-        dynamic_policy_proc,
-        dynamic_policy_conn,
-        dynamic_policy_runtime,
-    ) = start_dynamic_policy_worker(args)
-    dynamic_q_policy, dynamic_q_metadata = load_dynamic_q_policy(args)
-    dynamic_sac_checkpoint_available = os.path.isfile(
-        abs_checkpoint_path(args.dynamic_policy_checkpoint)
-    )
-    if str(args.dynamic_policy_mode) == "qlearning":
-        dynamic_policy_active = "qlearning"
-    elif str(args.dynamic_policy_mode) == "rule":
-        dynamic_policy_active = "rule"
-    elif dynamic_sac_checkpoint_available:
-        dynamic_policy_active = "sac"
-    else:
-        dynamic_policy_active = str(dynamic_policy_runtime)
+    dynamic_q_policy, _ = load_dynamic_q_policy(args)
+    dynamic_policy_active = DYNAMIC_POLICY_NAME
 
     client = carla.Client(args.host, args.port)
     client.set_timeout(30.0)
@@ -2789,10 +2487,7 @@ def main():
         "steer_rate_limited", "reacquired", "carla_steer", "throttle", "brake", "reverse",
         "dynamic_policy", "dynamic_tracks", "dynamic_risks", "dynamic_min_ttc_s",
         "dynamic_clearance_m", "dynamic_speed_scale", "dynamic_steer_residual",
-        "dynamic_emergency_stop", "dynamic_pedestrian_stop",
-        "dynamic_safety_shield_enabled", "dynamic_pedestrian_hazard_detected",
-        "dynamic_ttc_hazard_detected", "dynamic_fail_closed",
-        "dynamic_safety_reason", "dynamic_safety_hazard_reason",
+        "dynamic_q_stop_gate", "dynamic_q_fail_closed",
         "dynamic_pedestrian_tag_corrections", "dynamic_policy_error",
         "dynamic_q_state", "dynamic_q_action", "dynamic_q_value",
     ]
@@ -2839,40 +2534,20 @@ def main():
         allowed_classes=("pedestrian",),
     )
     dynamic_controller = DynamicAvoidanceController(
-        steer_residual_limit=float(args.dynamic_steer_residual_limit),
-        slow_ttc_s=float(args.dynamic_slow_ttc_s),
-        emergency_ttc_s=float(args.dynamic_emergency_ttc_s),
         clearance_m=float(args.dynamic_clearance_m),
-        pedestrian_hard_stop_distance_m=float(
-            args.dynamic_pedestrian_hard_stop_distance_m
-        ),
         ego_half_length=float(vehicle_specs.get("half_length", 2.3)),
         ego_half_width=float(vehicle_specs.get("half_width", 1.0)),
-        safety_shield_enabled=not bool(args.no_dynamic_safety_shield),
-    )
-    print(
-        "[dynamic-safety] shield={}".format(
-            "OFF (experimental)"
-            if args.no_dynamic_safety_shield
-            else "ON"
-        ),
-        flush=True,
     )
     dynamic_avoidance_enabled = bool(
         not args.no_dynamic_avoidance and lidar_sensor is not None
     )
-    dynamic_policy_expected = bool(
-        dynamic_avoidance_enabled
-        and dynamic_sac_checkpoint_available
-    )
-    dynamic_policy_last_reconnect_attempt = 0.0
-    dynamic_policy_last_error = ""
     latest_dynamic_state = {"frame": -1, "timestamp": None, "tracks": []}
     latest_dynamic_info = {
         "policy": "disabled" if not dynamic_avoidance_enabled else dynamic_policy_active,
         "speed_scale": 1.0,
         "steer_residual": 0.0,
-        "emergency_stop": False,
+        "q_stop_gate": False,
+        "policy_fail_closed": False,
         "track_count": 0,
         "risk_count": 0,
         "min_ttc_s": float("inf"),
@@ -2884,11 +2559,9 @@ def main():
     dynamic_actor_ids_last_frame = -100000
     print(
         "[dynamic-avoidance] {} per-frame semantic LiDAR | policy={} "
-        "slow_ttc={:.2f}s emergency_ttc={:.2f}s clearance={:.2f}m".format(
+        "clearance={:.2f}m | TTC/clearance are Q-state metrics only".format(
             "ON" if dynamic_avoidance_enabled else "OFF",
             dynamic_policy_active,
-            float(args.dynamic_slow_ttc_s),
-            float(args.dynamic_emergency_ttc_s),
             float(args.dynamic_clearance_m),
         ),
         flush=True,
@@ -2915,7 +2588,7 @@ def main():
     ignore_quit_until_ms = pygame.time.get_ticks() + 1200
 
     print(
-        "[controls] R CVT inference, click green slot | Q SAC/Q-learning/rule | RCLICK=moving pedestrian | ALT+RCLICK=stationary pedestrian | L LiDAR | 1-5 model | C/Shift+C weather | W/S/A/D/Space override | ESC quit",
+        "[controls] R Model 5 inference, click green slot | Q-learning fixed | RCLICK=moving pedestrian | ALT+RCLICK=stationary pedestrian | L LiDAR | C/Shift+C weather | W/S/A/D/Space override | ESC quit",
         flush=True,
     )
 
@@ -2988,38 +2661,6 @@ def main():
                             except Exception as exc:
                                 status = "LiDAR toggle failed: {}".format(exc)
                                 print("[LiDAR-error] {}".format(exc), flush=True)
-                    if event.key == pygame.K_q:
-                        available_dynamic_policies = []
-                        if dynamic_sac_checkpoint_available:
-                            available_dynamic_policies.append("sac")
-                        if dynamic_q_policy is not None:
-                            available_dynamic_policies.append("qlearning")
-                        available_dynamic_policies.append("rule")
-                        if dynamic_policy_active in available_dynamic_policies:
-                            policy_index = available_dynamic_policies.index(
-                                dynamic_policy_active
-                            )
-                            dynamic_policy_active = (
-                                available_dynamic_policies[
-                                    (policy_index + 1)
-                                    % len(available_dynamic_policies)
-                                ]
-                            )
-                        else:
-                            dynamic_policy_active = available_dynamic_policies[0]
-                        dynamic_controller.reset()
-                        dynamic_policy_last_error = ""
-                        latest_dynamic_info["policy"] = dynamic_policy_active
-                        status = "dynamic policy switched to {}".format(
-                            dynamic_policy_active
-                        )
-                        print(
-                            "[dynamic-policy] {} available={}".format(
-                                status,
-                                available_dynamic_policies,
-                            ),
-                            flush=True,
-                        )
                     if event.key == pygame.K_p:
                         if selecting_autopark_slot:
                             selecting_autopark_slot = False
@@ -3053,46 +2694,6 @@ def main():
                             selected_autopark_slot = None
                             status = "R requested: braking and CVT inference for slot selection"
                             print("[auto-park] requested", flush=True)
-                    if event.key in (
-                        pygame.K_1,
-                        pygame.K_2,
-                        pygame.K_3,
-                        pygame.K_4,
-                        pygame.K_5,
-                    ):
-                        slot = {
-                            pygame.K_1: "1",
-                            pygame.K_2: "2",
-                            pygame.K_3: "3",
-                            pygame.K_4: "4",
-                            pygame.K_5: "5",
-                        }[event.key]
-                        try:
-                            finish_benchmark("cancelled: model changed")
-                            status = "loading model {}".format(format_model_label(slot, model_presets))
-                            print("[model] {}".format(status), flush=True)
-                            reply = load_worker_model(conn, args, model_presets, slot)
-                            current_model_slot = slot
-                            current_model_label = format_model_label(current_model_slot, model_presets)
-                            current_model_epoch = reply.get("epoch")
-                            latest_prediction = None
-                            latest_hybrid_plan = None
-                            latest_oracle = None
-                            path_follower.clear("model changed")
-                            dynamic_controller.reset()
-                            pending_autopark = False
-                            selecting_autopark_slot = False
-                            selected_autopark_slot = None
-                            pending_snapshot = True
-                            status = "model {} loaded epoch={} val_loss={}".format(
-                                current_model_label,
-                                reply.get("epoch"),
-                                reply.get("val_loss"),
-                            )
-                            print("[model] {}".format(status), flush=True)
-                        except Exception as exc:
-                            status = "model load failed: {}".format(exc)
-                            print("[model-error] {}".format(exc), flush=True)
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and selecting_autopark_slot:
                     clicked_slot = select_clicked_free_slot(latest_prediction, event.pos, bev_rect)
                     if clicked_slot is None:
@@ -3540,77 +3141,20 @@ def main():
                     latest_dynamic_state["semantic_corrections"] = (
                         last_semantic_corrections
                     )
-                    dynamic_action = None
                     dynamic_q_info = {}
-                    reconnect_now = time.monotonic()
-                    if (
-                        dynamic_policy_active == "sac"
-                        and
-                        dynamic_policy_expected
-                        and dynamic_policy_conn is None
-                        and reconnect_now - dynamic_policy_last_reconnect_attempt
-                        >= float(args.dynamic_policy_reconnect_s)
-                    ):
-                        dynamic_policy_last_reconnect_attempt = reconnect_now
-                        try:
-                            (
-                                dynamic_policy_conn,
-                                reconnect_status,
-                            ) = connect_dynamic_policy_once(args)
-                            dynamic_policy_runtime = "sac"
-                            dynamic_policy_last_error = ""
-                            print(
-                                "[dynamic-policy] reconnected: {}".format(
-                                    reconnect_status
-                                ),
-                                flush=True,
-                            )
-                        except Exception as exc:
-                            dynamic_policy_last_error = str(exc)
-                    if (
-                        dynamic_policy_active == "sac"
-                        and dynamic_policy_conn is not None
-                    ):
-                        try:
-                            dynamic_action = dynamic_policy_action(
-                                dynamic_policy_conn,
-                                latest_dynamic_state,
-                                command,
-                                follower_speed,
-                            )
-                        except Exception as exc:
-                            print(
-                                "[dynamic-policy-warning] SAC inference failed: {}".format(
-                                    exc
-                                ),
-                                flush=True,
-                            )
-                            try:
-                                dynamic_policy_conn.close()
-                            except Exception:
-                                pass
-                            dynamic_policy_conn = None
-                            dynamic_policy_runtime = "rule"
-                            dynamic_policy_last_error = str(exc)
-                            dynamic_policy_last_reconnect_attempt = time.monotonic()
-                    elif (
-                        dynamic_policy_active == "qlearning"
-                        and dynamic_q_policy is not None
-                    ):
-                        q_observation, _ = build_policy_observation(
-                            latest_dynamic_state,
-                            command,
-                            follower_speed,
-                        )
-                        dynamic_action, dynamic_q_info = (
-                            dynamic_q_policy.predict(q_observation)
-                        )
+                    q_observation, _ = build_policy_observation(
+                        latest_dynamic_state,
+                        command,
+                        follower_speed,
+                    )
+                    dynamic_action, dynamic_q_info = (
+                        dynamic_q_policy.predict(q_observation)
+                    )
                     command, latest_dynamic_info = dynamic_controller.apply(
                         command,
                         latest_dynamic_state,
                         follower_speed,
                         policy_action=dynamic_action,
-                        policy_name=dynamic_policy_active,
                     )
                     if dynamic_q_info:
                         latest_dynamic_info["q_state"] = int(
@@ -3625,36 +3169,13 @@ def main():
                         latest_dynamic_info["q_value"] = float(
                             dynamic_q_info.get("q_value", 0.0)
                         )
-                    if (
-                        dynamic_policy_active == "sac"
-                        and
-                        dynamic_policy_expected
-                        and dynamic_policy_conn is None
-                        and bool(args.dynamic_policy_fail_closed)
-                    ):
-                        command["throttle"] = 0.0
-                        command["brake"] = 1.0
-                        command["steer"] = 0.0
-                        command["status"] = (
-                            "{} | DYN FAIL-CLOSED: SAC disconnected"
-                        ).format(command.get("status", "AUTO"))
-                        latest_dynamic_info["policy"] = "sac-disconnected"
-                        latest_dynamic_info["speed_scale"] = 0.0
-                        latest_dynamic_info["steer_residual"] = 0.0
-                        latest_dynamic_info["emergency_stop"] = True
-                        latest_dynamic_info["fail_closed"] = True
-                        latest_dynamic_info["safety_reason"] = (
-                            "policy-disconnected"
-                        )
-                        latest_dynamic_info["policy_error"] = (
-                            dynamic_policy_last_error
-                        )
                 else:
                     latest_dynamic_info = {
                         "policy": "disabled" if not dynamic_avoidance_enabled else "idle",
                         "speed_scale": 1.0,
                         "steer_residual": 0.0,
-                        "emergency_stop": False,
+                        "q_stop_gate": False,
+                        "policy_fail_closed": False,
                         "track_count": len(latest_dynamic_state.get("tracks") or []),
                         "risk_count": 0,
                         "min_ttc_s": float("inf"),
@@ -3713,43 +3234,11 @@ def main():
                         "dynamic_steer_residual": "{:.6f}".format(
                             float(latest_dynamic_info.get("steer_residual", 0.0))
                         ),
-                        "dynamic_emergency_stop": bool(
-                            latest_dynamic_info.get("emergency_stop", False)
+                        "dynamic_q_stop_gate": bool(
+                            latest_dynamic_info.get("q_stop_gate", False)
                         ),
-                        "dynamic_pedestrian_stop": bool(
-                            latest_dynamic_info.get(
-                                "pedestrian_hard_stop",
-                                False,
-                            )
-                        ),
-                        "dynamic_safety_shield_enabled": bool(
-                            latest_dynamic_info.get(
-                                "safety_shield_enabled",
-                                not bool(args.no_dynamic_safety_shield),
-                            )
-                        ),
-                        "dynamic_pedestrian_hazard_detected": bool(
-                            latest_dynamic_info.get(
-                                "pedestrian_hazard_detected",
-                                False,
-                            )
-                        ),
-                        "dynamic_ttc_hazard_detected": bool(
-                            latest_dynamic_info.get(
-                                "ttc_hazard_detected",
-                                False,
-                            )
-                        ),
-                        "dynamic_fail_closed": bool(
-                            latest_dynamic_info.get("fail_closed", False)
-                        ),
-                        "dynamic_safety_reason": latest_dynamic_info.get(
-                            "safety_reason",
-                            "",
-                        ),
-                        "dynamic_safety_hazard_reason": latest_dynamic_info.get(
-                            "safety_hazard_reason",
-                            "",
+                        "dynamic_q_fail_closed": bool(
+                            latest_dynamic_info.get("policy_fail_closed", False)
                         ),
                         "dynamic_pedestrian_tag_corrections": int(
                             (
@@ -4296,10 +3785,9 @@ def main():
                 )
             )
             dynamic_hud = (
-                "DYN={} shield={} selected={} applied={} q={} tracks={} risk={} pedfix={} TTC={} clear={} speed={:.0f}% steer_res={:+.3f}{} {}"
+                "DYN={} selected={} applied={} q={} tracks={} risk={} pedfix={} TTC={} clear={} speed={:.0f}% steer_res={:+.3f}{}"
             ).format(
                 "ON" if dynamic_avoidance_enabled else "OFF",
-                "OFF" if args.no_dynamic_safety_shield else "ON",
                 str(dynamic_policy_active),
                 str(latest_dynamic_info.get("policy", "-")),
                 str(latest_dynamic_info.get("q_action", "-")),
@@ -4318,8 +3806,7 @@ def main():
                 "-" if not math.isfinite(dynamic_clearance) else "{:.1f}m".format(dynamic_clearance),
                 100.0 * float(latest_dynamic_info.get("speed_scale", 1.0)),
                 float(latest_dynamic_info.get("steer_residual", 0.0)),
-                " STOP" if latest_dynamic_info.get("emergency_stop") else "",
-                str(latest_dynamic_info.get("safety_reason", "")),
+                " STOP" if latest_dynamic_info.get("q_stop_gate") else "",
             )
             text_lines = [
                 (
@@ -4368,17 +3855,6 @@ def main():
                 flush=True,
             )
         benchmark_recorder.close()
-        if dynamic_policy_conn is not None:
-            try:
-                dynamic_policy_conn.send({"cmd": "close"})
-                dynamic_policy_conn.close()
-            except Exception:
-                pass
-        if dynamic_policy_proc is not None:
-            try:
-                dynamic_policy_proc.terminate()
-            except Exception:
-                pass
         try:
             conn.send({"cmd": "close"})
             conn.close()

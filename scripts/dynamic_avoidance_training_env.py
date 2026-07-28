@@ -1,9 +1,8 @@
 #!/usr/bin/env python
-"""Fast residual-parking curriculum with the live controller observation contract.
+"""Fast synthetic curriculum for the binary Q-learning stop gate.
 
-This environment pre-trains the SAC residual actor without requiring a second
-CARLA server.  CARLA fine-tuning can then reuse the exact observation/action
-vectors recorded by the live inference client.
+The environment uses the same observation and raw normal/stop action contract
+as the live CARLA inference client without requiring a second CARLA server.
 """
 
 from __future__ import print_function
@@ -19,7 +18,7 @@ from dynamic_obstacle_avoidance import (
 )
 
 
-class DynamicParkingResidualEnv(object):
+class DynamicParkingQEnv(object):
     observation_dim = OBSERVATION_SIZE
     action_dim = 2
 
@@ -146,30 +145,6 @@ class DynamicParkingResidualEnv(object):
             self.speed_mps * 3.6,
         )
         return observation
-
-    def expert_action(self):
-        risk = analyze_dynamic_risk(
-            self._tracks(),
-            self.speed_mps,
-            reverse=self.direction < 0.0,
-        )
-        ttc = float(risk["min_ttc_s"])
-        if not math.isfinite(ttc) or ttc >= 3.6:
-            speed_raw = 1.0
-        elif ttc <= 1.15:
-            speed_raw = -1.0
-        else:
-            speed_scale = (ttc - 1.15) / (3.6 - 1.15)
-            speed_raw = 2.0 * speed_scale - 1.0
-        steer = 0.0
-        if risk["risky_tracks"] and math.isfinite(ttc) and ttc < 3.6:
-            y = float(risk["risky_tracks"][0]["y"])
-            if abs(y) <= 0.10:
-                y = -1.0 if int(risk["risky_tracks"][0]["object_id"]) % 2 else 1.0
-            steer = -math.copysign(0.92, y)
-            if self.direction < 0.0:
-                steer *= -1.0
-        return np.asarray([speed_raw, steer], dtype=np.float32)
 
     def step(self, action):
         action = np.clip(np.asarray(action, dtype=np.float32).reshape(2), -1.0, 1.0)
