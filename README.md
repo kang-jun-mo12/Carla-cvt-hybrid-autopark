@@ -27,14 +27,14 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 
 2026-07-28에 녹화한 CARLA 라이브 추론 영상 6개를 [데모 영상 Release](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/tag/demo-2026-07-28)에 공개했습니다. 저장소를 복제할 때 대용량 영상까지 내려받지 않도록 영상 원본은 Git 커밋이 아닌 Release 자산으로 제공합니다.
 
-| 녹화 시각 | 길이 | 원본 영상 |
-|---|---:|---|
-| 13:15:05 | 00:48 | [MP4 (91.56MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.15.05.01.mp4) |
-| 13:17:14 | 01:00 | [MP4 (115.00MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.17.14.02.mp4) |
-| 13:19:25 | 01:05 | [MP4 (125.15MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.19.25.04.mp4) |
-| 13:22:05 | 00:36 | [MP4 (72.41MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.22.05.06.mp4) |
-| 13:31:41 | 00:45 | [MP4 (86.77MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.31.41.07.mp4) |
-| 13:58:27 | 00:30 | [MP4 (58.85MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.58.27.08.mp4) |
+| 녹화 시각 | 길이 | 영상 내용 | 원본 영상 |
+|---|---:|---|---|
+| 13:15:05 | 00:48 | 일반 주차 | [MP4 (91.56MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.15.05.01.mp4) |
+| 13:17:14 | 01:00 | 움직이는 보행자 추가 후 주차 | [MP4 (115.00MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.17.14.02.mp4) |
+| 13:19:25 | 01:05 | 날씨 변화 환경에서 CVT 성능 확인 | [MP4 (125.15MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.19.25.04.mp4) |
+| 13:22:05 | 00:36 | 악천후와 움직이는 보행자가 함께 존재할 때 주차 | [MP4 (72.41MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.22.05.06.mp4) |
+| 13:31:41 | 00:45 | 평행주차 | [MP4 (86.77MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.31.41.07.mp4) |
+| 13:58:27 | 00:30 | 전진으로 시작하는 주차 | [MP4 (58.85MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.58.27.08.mp4) |
 
 ## 주요 기능
 
