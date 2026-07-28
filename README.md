@@ -1,4 +1,4 @@
-# CARLA Model 5 CVT + Q-learning 자동주차
+# CARLA CVT + Hybrid A* + Q-learning 자동주차
 
 CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 차량을 찾고, 사용자가 고른 주차칸까지 Hybrid A* 경로를 만들어 자동으로 주차하는 프로젝트입니다. 주차 도중에는 Semantic LiDAR로 보행자를 매 프레임 추적하고, tabular Q-learning이 Hybrid A* 주차 제어를 통과시킬지 즉시 정지시킬지를 결정합니다.
 
