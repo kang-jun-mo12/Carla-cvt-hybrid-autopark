@@ -76,32 +76,147 @@ flowchart LR
 | 주황색 화살표 | 프레임 간 LiDAR 중심점으로 추정한 보행자 이동 방향 |
 | `q=normal` / `q=stop` | 현재 상태에서 Q 값이 더 큰 행동 |
 
-### 2. 경로가 만들어지는 방식
-
-![8채널 BEV를 사용한 Hybrid A* 경로 생성 예시](docs/assets/hybrid_astar_parking_path.png)
-
-Hybrid A*는 점 하나만 움직이는 것이 아니라 Tesla Model 3의 길이, 폭, wheelbase, 최대 조향각을 반영한 차량 몸체로 충돌을 검사합니다. 경로 끝에는 주차칸 중심으로 곧게 후진하는 terminal dock을 붙입니다. 실행 중에는 경로를 현재 ego 좌표로 다시 투영하고 `TRACK → INSERT → ALIGN → STOP` 순서로 정밀하게 마무리합니다.
-
-주차 완료는 마지막 점에 가까워졌다는 이유로 바로 선언하지 않습니다. 위치·종방향·횡방향·yaw·저속 조건을 8 tick 연속 만족해야 종료하며, 실제 조향이 시작된 뒤에는 최종 정렬 조건을 만족할 때까지 추종을 계속합니다.
-
 ## 어떻게 구현했나
 
-### 카메라와 Model 5
+### 1. CVT: 4개 카메라를 하나의 BEV로 바꾸는 방법
+
+CVT는 차량 주변의 카메라 영상을 위에서 내려다본 좌표계로 바꾸는 인식 모델입니다. 이 프로젝트에서는 전·후·좌·우 영상을 한 번에 보고, 빈 주차칸과 차량을 **ego 차량 기준 실제 미터 좌표의 폴리곤**으로 예측하도록 Model 5를 학습했습니다.
+
+#### 실제 학습 데이터 한 장을 보면
+
+![Model 5 학습 split의 실제 4카메라 입력과 정답 BEV](docs/assets/cvt_model5_actual_training_sample.png)
+
+위 이미지는 설명용 가상 장면이 아니라 Model 5 학습 manifest의 `train[9202]`에 실제로 들어간 샘플입니다.
+
+- scene ID: `continuous_20260719_010212_058578_000728`
+- CARLA sensor frame: `294941`
+- 날씨: `ClearNoon`
+- 왼쪽: 같은 시각에 저장된 `front`, `rear`, `left`, `right` 원본 RGB 이미지
+- 오른쪽: 같은 frame의 정답 주차칸 6개와 차량 6개를 ego-BEV로 옮긴 결과
+
+여기서 왼쪽 4장만 신경망 입력입니다. 오른쪽 폴리곤은 학습할 때 모델이 맞혀야 하는 정답이며, Semantic LiDAR 영상은 CVT 입력으로 사용하지 않습니다.
+
+#### 수집한 장면을 학습 sample로 만드는 과정
+
+한 sample을 만드는 과정은 다음과 같습니다.
+
+1. CARLA에서 `400×300`, FOV `100°`인 RGB 카메라 4장을 동일 sensor frame에 저장합니다.
+2. 각 카메라의 intrinsic·extrinsic calibration, ego 자세, 날씨를 함께 기록합니다.
+3. Town05 주차장의 검증된 슬롯 geometry와 CARLA 차량 actor의 차체 footprint를 world 좌표에서 가져옵니다.
+4. 모든 정답을 현재 ego 차량 좌표로 변환하고, `x/y=-10~10m` 범위 밖의 물체를 제외합니다.
+5. 차량 footprint와 겹치는 슬롯은 occupied, 겹치지 않는 슬롯은 free로 판정합니다.
+6. 폴리곤을 `200×200` dense 정답과 `16×16` detection-grid 정답으로 변환해 `.npz`에 저장합니다.
+
+따라서 모델은 화면의 색만 외우는 것이 아니라, 서로 다른 카메라에 나뉘어 보이는 선과 차량을 **같은 ego 좌표의 주차장 구조**로 맞추는 문제를 학습합니다.
+
+#### 모델 안에서 처리되는 순서
+
+```mermaid
+flowchart LR
+    I["동일 frame RGB 4장<br/>4 × 3 × 300 × 400"] --> B["공유 EfficientNet-V2-L<br/>endpoint 3·5 특징"]
+    K["카메라 intrinsic·extrinsic"] --> G["ray geometry +<br/>camera embedding"]
+    B --> A["cross-view attention"]
+    G --> A
+    Q["16 × 16 BEV query"] --> A
+    A --> D["200 × 200<br/>segmentation·center"]
+    A --> P["16 × 16<br/>object·class·4 corners"]
+    D --> O["주차칸·차량<br/>metric polygon"]
+    P --> O
+```
+
+네 카메라마다 별도 모델을 두지 않고 **ImageNet으로 사전학습된 EfficientNet-V2-L 하나의 가중치를 공유**합니다. backbone의 중간 특징에 다음 정보를 붙입니다.
+
+- 이미지 안에서 해당 feature가 어느 픽셀에 있는지
+- calibration으로 계산한 카메라 광선이 ego 좌표의 어느 방향을 보는지
+- 전·후·좌·우 중 어느 카메라에서 온 특징인지
+
+그다음 `16×16`개의 BEV query가 cross-view attention으로 네 시점에서 필요한 특징을 가져옵니다. 쉽게 말하면 각 BEV 칸이 “나를 설명하는 영상 정보가 네 카메라 중 어디에 있는가?”를 찾아 모으는 과정입니다.
+
+마지막에는 두 종류의 head를 사용합니다.
+
+| 출력 head | 학습하는 내용 | 최종 용도 |
+|---|---|---|
+| dense head | `200×200` parking/vehicle segmentation과 중심 heatmap | 물체가 있을 영역과 중심을 안정적으로 찾음 |
+| polygon head | objectness, 클래스, 네 corner offset, corner visibility | 주차칸과 차량을 실제 미터 단위 사각 폴리곤으로 복원 |
+
+#### 실제 학습 설정
 
 | 항목 | 현재 사양 |
 |---|---|
 | 카메라 | `front`, `rear`, `left`, `right` RGB 4개 |
 | 해상도 / FOV | 카메라별 `400×300`, `100°` |
-| 모델 | Model 5, EfficientNet-V2-L, best epoch 22 |
-| 학습 입력 | 51,376 samples |
-| 검증 입력 | 2,160 samples |
+| backbone | ImageNet pretrained EfficientNet-V2-L, endpoint `3,5` |
+| BEV attention | query `16×16`, hidden `264`, 6 heads |
 | BEV 범위 | ego 기준 x/y 각각 `-10~10m` |
 | BEV 해상도 | `200×200`, `0.1m/pixel` |
 | 출력 클래스 | `parking`, `vehicle` |
+| 전체 / train / validation | 53,536 / 51,376 / 2,160 samples |
+| batch / 목표 epoch | 6 / 40 |
+| optimizer | AdamW, weight decay `1e-4` |
+| learning rate | OneCycle, `1.5e-4 → 3e-4 → 1.5e-5` |
+| 안정화 | BF16 AMP, gradient clip `1.0`, early stopping patience 10 |
+| 재현 설정 | seed 42 |
 
-4개 카메라 특징에 카메라 위치와 ray geometry를 붙이고 cross-view attention으로 `16×16` BEV query를 만듭니다. 이후 segmentation, center, polygon head가 주차칸과 차량의 metric polygon을 출력합니다. 라이브 worker는 Python 3.11/CUDA에서 Model 5를 실행하고 CARLA 제어 프로세스는 Python 3.7에서 센서·차량을 관리합니다.
+이미지는 `0~1` 범위로 바꾼 뒤 ImageNet mean/std로 정규화합니다. 같은 장면의 카메라 4장은 `[4, 3, 300, 400]` tensor로 묶어 모델에 전달합니다.
 
-### Semantic LiDAR와 보행자 방향
+학습 손실은 “영역, 중심, 종류, 네 꼭짓점”을 동시에 잘 맞히도록 구성했습니다.
+
+| 손실 | 쉬운 의미 | 가중치 |
+|---|---|---:|
+| segmentation focal + Dice | parking/vehicle 영역을 픽셀 단위로 맞춤 | 1.0 |
+| center focal | 물체 중심이 어디인지 맞춤 | 0.1 |
+| objectness focal | 해당 BEV grid에 물체가 있는지 맞춤 | 0.75 |
+| class BCE | parking인지 vehicle인지 맞춤 | 0.00625 |
+| corner Smooth L1 | 네 꼭짓점 좌표 오차를 줄임 | 0.05 |
+| polygon GIoU | 예측 폴리곤과 정답 폴리곤의 겹침을 높임 | 0.05 |
+| visibility BCE | 각 corner가 유효하게 보이는지 맞춤 | 0.003 |
+
+한 epoch마다 train 학습 후 validation을 수행하고, validation total loss가 가장 낮아질 때 `best.pt`를 갱신합니다. 현재 Model 5는 **epoch 22, validation loss 0.043491** 체크포인트입니다. validation 2,160장은 Clear·Cloudy·Wet·Rain과 Noon·Sunset·Night의 12개 날씨 조합에 각 180장씩 배치해 특정 날씨만 잘 맞는 모델이 선택되는 것을 줄였습니다.
+
+이 validation loss는 학습 중 체크포인트를 고르는 기준입니다. 실제 주차 성공 여부는 뒤의 96회 CARLA closed-loop benchmark로 따로 확인했습니다.
+
+라이브 실행에서는 Python 3.11/CUDA worker가 Model 5를 계산하고, Python 3.7 CARLA 프로세스가 센서와 차량 제어를 담당합니다. 이 분리 덕분에 CARLA 0.9.15의 Python 환경을 유지하면서 최신 PyTorch GPU 추론을 사용할 수 있습니다.
+
+### 2. Hybrid A*: 검출한 슬롯까지 주차 경로를 만드는 방법
+
+![8채널 BEV를 사용한 Hybrid A* 경로 생성 예시](docs/assets/hybrid_astar_parking_path.png)
+
+사용자가 CVT가 찾은 초록 슬롯을 클릭하면 먼저 슬롯 장축과 통로 방향을 이용해 **주차 완료 위치와 최종 차량 yaw**를 계산합니다. 목표는 차량 앞부분이 통로를 향하는 후진주차 자세 하나로 확정합니다.
+
+경로 계획에 사용하는 장애물은 두 계층을 합칩니다.
+
+- CVT의 vehicle segmentation과 명시적 차량 polygon
+- Semantic LiDAR에서 높이·작은 component를 거른 정적 물체와 차량 점유
+
+선택한 빈 슬롯 안으로 번진 segmentation은 지우되, 명시적으로 검출된 차량 polygon과 실제 LiDAR 물체는 다시 채웁니다. 이 결과는 화면 장식이 아니라 planner의 충돌 검사에 쓰이는 내부 BEV입니다.
+
+Hybrid A*의 한 상태는 다음과 같습니다.
+
+```text
+state = [rear_x, rear_y, yaw, direction, steer]
+```
+
+일반적인 2D A*가 점을 상하좌우로 옮기는 것과 달리, 이 planner는 후륜축 bicycle model로 전진·후진하면서 실제로 만들 수 있는 조향 궤적만 확장합니다.
+
+```text
+curvature = tan(steer) / wheelbase
+yaw_next  = yaw + signed_distance × curvature
+```
+
+Tesla Model 3의 길이 `4.791780m`, 폭 `2.163450m`, wheelbase `3.004647m`, 조향 한계를 사용하고, 각 후보 경로를 0.1m 간격으로 적분해 전체 차체가 장애물이나 BEV 경계를 침범하는지 검사합니다. 경로 비용에는 거리뿐 아니라 후진, 기어 전환, 큰 조향, 급격한 조향 변화, 장애물 근접 패널티가 들어갑니다.
+
+탐색 속도와 도착 정밀도를 함께 확보하기 위해 다음을 결합했습니다.
+
+1. 장애물을 반영한 2D Dijkstra 거리로 목표에 유리한 상태를 먼저 탐색합니다.
+2. 목표 근처에서는 Reeds–Shepp analytic expansion으로 전진·후진 곡선을 직접 연결합니다.
+3. 마지막에는 조향각 0, 목표 yaw 고정, R 기어인 **직선 terminal dock**을 붙여 슬롯 중심으로 후진합니다.
+4. 완성된 기하 경로에 곡률·기어 전환·가감속 한계를 반영해 각 점의 목표 속도를 만듭니다.
+
+실행 중에는 처음 만든 경로를 현재 ego 좌표로 계속 재투영하고, 추종기가 `TRACK → INSERT → ALIGN → STOP` 단계로 조향·가속·브레이크 명령을 계산합니다. 마지막 점에 한 번 가까워졌다는 이유로 완료하지 않고, 위치·종방향·횡방향·yaw·저속 조건을 **8 tick 연속** 만족해야 주차 완료로 판정합니다. 경로 추종이 시작된 뒤에는 고정된 주행 종료 시간 대신 이 최종 정렬 조건을 만족할 때까지 계속 제어합니다.
+
+### 3. Q-learning: 보행자를 보고 주차 제어를 멈추는 방법
+
+#### 먼저 LiDAR로 보행자 상태를 만든다
 
 | 항목 | 현재 사양 |
 |---|---|
@@ -120,9 +235,9 @@ Semantic LiDAR의 `object_idx`와 semantic tag로 같은 보행자의 포인트�
 
 world 좌표에서 속도를 계산하기 때문에 ego 차량이 움직여도 정지 보행자에게 가짜 속도가 생기는 것을 줄일 수 있습니다. 현재 위치와 속도로 0, 0.5, 1, 2초 뒤 위치를 예측하고 BEV에 점·선·화살표로 표시합니다.
 
-Semantic tag와 actor ID는 CARLA 시뮬레이터 메타데이터입니다. 따라서 이 부분은 실제 센서용 point-cloud detector가 아니라 CARLA에서 동적 제어 구조를 검증하기 위한 구현입니다.
+Semantic tag와 actor ID는 CARLA 시뮬레이터 메타데이터입니다. 따라서 이 부분은 실제 센서용 point-cloud detector가 아니라 CARLA에서 동적 정지 제어 구조를 검증하기 위한 구현입니다. 차량·정적 물체는 Hybrid A* 점유에는 사용하지만 Q-learning 동적 track에는 보행자만 전달합니다.
 
-### Q-learning Stop Gate
+#### Q-table이 `normal`과 `stop` 중 하나를 고른다
 
 현재 Q-learning은 Hybrid A* 기본 제어의 진행 여부를 결정하는 이진 stop gate입니다.
 
@@ -141,7 +256,7 @@ TTC 4 × 진행 거리 4 × 횡 위치 5 × 횡 움직임 4
 17,280 states × 2 actions = 34,560 Q values
 ```
 
-학습 중에는 epsilon-greedy로 `normal/stop`을 탐색하고 다음 식으로 Q 값을 갱신했습니다.
+연속된 LiDAR 추적 결과는 81차원 observation으로 정리한 뒤 위 구간 조합의 상태 번호 하나로 바꿉니다. 학습 중에는 epsilon-greedy로 `normal/stop`을 탐색하고 다음 식으로 Q 값을 갱신했습니다.
 
 ```text
 target = reward + gamma × max Q(next_state)
@@ -157,25 +272,22 @@ Q(state, action) ← Q(state, action)
 | epsilon | 1.0 → 0.03, 첫 80%에서 감소 |
 | 실제 CARLA 추론 | epsilon 0, `argmax Q(state)` |
 
-핵심 보상은 위험한데 `stop`하면 `+8`, 위험한데 `normal`이면 `-18`, 안전한데 계속 `stop`하면 `-1`, 안전하게 `normal`이면 `+0.15`입니다. 그래서 무조건 멈추는 정책과 위험을 무시하는 정책을 모두 감점합니다. 자세한 상태 구간과 보상은 [Q-learning Stop Gate 문서](docs/Q_LEARNING_STOP_GATE_KR.md)에 정리되어 있습니다.
+식의 의미는 간단합니다. 현재 행동의 Q 값을 `이번에 받은 보상 + 다음 상태에서 얻을 수 있는 가장 큰 미래 Q 값` 쪽으로 `alpha=0.12`만큼 이동합니다. `gamma=0.99`이므로 바로 다음 순간뿐 아니라 이후의 안전한 진행도 중요하게 봅니다.
+
+핵심 보상은 위험한데 `stop`하면 `+8`, 위험한데 `normal`이면 `-18`, 안전한데 계속 `stop`하면 `-1`, 안전하게 `normal`이면 `+0.15`입니다. 그래서 위험한 진행과 불필요한 정지를 모두 감점합니다. 학습 초기에 TTC 기반 전문가 step 50,000개로 Q-table을 먼저 채우고, 이어서 epsilon-greedy 250,000 step으로 탐색했습니다. 이 전문가는 초기 학습 신호를 만드는 역할이고, 저장된 Q-table의 실제 추론 행동은 `argmax Q(state)`가 정합니다.
+
+CARLA 추론 중에는 Q 값을 다시 업데이트하거나 무작위 탐색하지 않습니다. 현재 상태에서 Q 값이 큰 행동을 완전 greedy하게 선택하며, 결과가 `stop`이면 다음과 같이 최종 제어를 바꿉니다.
+
+```text
+Hybrid A* 기본 명령: throttle, steer, brake
+
+Q = normal  → 기본 명령 그대로 VehicleControl에 전달
+Q = stop    → throttle = 0, brake = 1.0, steer = 기본 조향 유지
+```
+
+보행자가 지나가 상태가 안전한 구간으로 바뀌고 `normal`의 Q 값이 다시 커지면, 정지 전에 따라가던 Hybrid A* 경로 제어를 이어갑니다. 자세한 상태 구간과 보상은 [Q-learning Stop Gate 문서](docs/Q_LEARNING_STOP_GATE_KR.md)에 정리되어 있습니다.
 
 Q 체크포인트가 없으면 추론기 시작을 중단합니다. 실행 중 Q 출력이 두 액션 형식과 다르면 `brake=1.0`의 fail-closed 정지를 적용합니다.
-
-## 학습 데이터
-
-![실제 수집 샘플의 4카메라 입력과 검사용 LiDAR BEV](docs/assets/training_sample_4cam_lidar_bev.png)
-
-Model 5 데이터는 CARLA `Town05`에서 직접 수집했습니다. 한 sample에는 동일 frame ID의 카메라 4장, ego 자세와 제어, 날씨, calibration, 주차칸·차량 polygon label이 들어갑니다. label은 CARLA actor와 검증된 주차장 geometry를 ego 좌표로 변환해 생성합니다.
-
-위 이미지의 LiDAR BEV는 수집·정합 검사용입니다. Model 5 신경망에는 위쪽 RGB 4장만 입력되며, 라이브 Semantic LiDAR는 별도 보행자 추적과 경로 점유 계층에서 사용됩니다.
-
-| 데이터 구성 | sample 수 |
-|---|---:|
-| 전체 유효 sample | 53,536 |
-| train | 51,376 |
-| validation | 2,160 |
-
-Clear, Cloudy, Wet, Rain과 Noon, Sunset, Night 조합을 포함하며 검증 split은 12개 날씨에 각 180장씩 균형을 맞췄습니다.
 
 ## 잘 구현됐는지 어떻게 확인했나
 
