@@ -155,15 +155,15 @@ Q-learning 모드에서는 선택된 액션을 매 LiDAR 프레임마다 다시 
 - 정지 보행자가 가까이 있지만 TTC 위험 목록에는 없더라도 Q stop 결정을 무시하지 않는다.
 - 보행자가 지나가 상태가 안전 구간으로 바뀌고 `normal`의 Q 값이 커지면 기존 주차 제어가 다시 진행한다.
 
-현재 비교 실행에서는 별도 규칙 기반 safety shield를 끄고 Q stop-gate의 결정만 볼 수 있도록 실행한다. 따라서 HUD의 `q=stop`과 `DYN qlearning STOP`은 규칙 강제 정지가 아니라 Q-table이 선택한 정지다.
+현재 추론기의 동적 장애물 정책은 Q-learning stop gate 하나로 고정된다. 별도 규칙 기반 safety shield는 없으며, HUD의 `q=stop`과 `DYN qlearning STOP`은 Q-table이 선택한 정지만 보여 준다. TTC와 최근접 거리는 Q 상태 계산과 관찰용 지표이고 제어기를 직접 정지시키지 않는다.
 
 ## 9. 실행과 로그 확인
 
 ```powershell
-.\run_caa_grid_cvt_parking_inference.ps1 `
-  --dynamic-policy-mode qlearning `
-  --no-dynamic-safety-shield
+.\run_caa_grid_cvt_parking_inference.ps1
 ```
+
+Q 체크포인트가 없으면 추론기 시작을 중단한다. 실행 중 Q 출력이 `normal/stop` 형식이 아니면 다른 정책으로 fallback하지 않고 즉시 throttle 0, brake 1.0을 적용한다.
 
 HUD와 `autopark_control_log.csv`에서 다음 값을 확인할 수 있다.
 
@@ -171,8 +171,9 @@ HUD와 `autopark_control_log.csv`에서 다음 값을 확인할 수 있다.
 - `dynamic_q_action`: `normal` 또는 `stop`
 - `dynamic_q_value`: 선택 액션의 Q 값
 - `dynamic_speed_scale`: `normal=1.0`, `stop=0.0`
-- `dynamic_safety_shield_enabled`: 현재 비교 실행에서는 false
-- `dynamic_pedestrian_hazard_detected`, `dynamic_ttc_hazard_detected`: 규칙 검출 결과(관찰용이며 shield OFF에서는 제어를 덮어쓰지 않음)
+- `dynamic_q_stop_gate`: Q가 실제로 stop 게이트를 닫았는지 여부
+- `dynamic_q_fail_closed`: Q 출력 누락·형식 오류로 fail-closed 정지가 적용됐는지 여부
+- `dynamic_min_ttc_s`, `dynamic_clearance_m`: Q 상태 및 관찰용 위험 지표
 
 ## 10. 관련 파일
 
@@ -191,4 +192,4 @@ HUD와 `autopark_control_log.csv`에서 다음 값을 확인할 수 있다.
 - 정지 전용이므로 보행자를 돌아가는 경로를 만들 수 없다.
 - 17,280개 상태 중 학습에서 방문하지 않은 상태는 기본적으로 `normal`이다.
 - 합성 환경과 CARLA의 보행자 움직임, LiDAR 노이즈에는 차이가 있다.
-- safety shield를 끈 비교 모드는 Q-learning의 오판을 그대로 보여 주므로 연구·검증용이다. 실제 안전 운용에서는 독립 안전 장치를 함께 켜야 한다.
+- 별도 안전 실드가 없으므로 Q-learning의 오판이 차량 제어에 그대로 반영될 수 있다. 이 구성은 CARLA 연구·검증용이며 실제 안전 운용을 보장하지 않는다.

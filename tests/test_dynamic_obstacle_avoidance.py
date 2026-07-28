@@ -94,7 +94,7 @@ def test_pedestrian_only_tracker_excludes_every_vehicle_track():
     assert state["tracks"][0]["class_name"] == "pedestrian"
 
 
-def test_forward_collision_generates_emergency_stop():
+def test_low_ttc_is_telemetry_only_when_qlearning_selects_normal():
     track = {
         "object_id": 9,
         "class_name": "vehicle",
@@ -110,7 +110,7 @@ def test_forward_collision_generates_emergency_stop():
     risk = analyze_dynamic_risk([track], speed_mps=2.0, reverse=False)
     assert risk["min_ttc_s"] <= 1.15
 
-    controller = DynamicAvoidanceController(emergency_ttc_s=1.15)
+    controller = DynamicAvoidanceController()
     command = {
         "throttle": 0.4,
         "brake": 0.0,
@@ -119,11 +119,17 @@ def test_forward_collision_generates_emergency_stop():
         "planned_speed_kmh": 6.0,
         "status": "AUTO",
     }
-    adjusted, info = controller.apply(command, {"tracks": [track]}, speed_kmh=7.2)
-    assert adjusted["throttle"] == 0.0
-    assert adjusted["brake"] >= 0.82
+    adjusted, info = controller.apply(
+        command,
+        {"tracks": [track]},
+        speed_kmh=7.2,
+        policy_action=np.asarray([1.0, 0.0], dtype=np.float32),
+    )
+    assert adjusted["throttle"] == command["throttle"]
+    assert adjusted["brake"] == command["brake"]
     assert adjusted["steer"] == command["steer"]
-    assert info["emergency_stop"]
+    assert info["min_ttc_s"] <= 1.15
+    assert not info["q_stop_gate"]
 
 
 def test_reverse_risk_uses_rear_travel_direction():
@@ -145,7 +151,7 @@ def test_reverse_risk_uses_rear_travel_direction():
     assert not math.isfinite(forward_risk["min_ttc_s"])
 
 
-def test_learned_residual_is_neutral_when_path_is_clear():
+def test_qlearning_normal_is_neutral_when_path_is_clear():
     controller = DynamicAvoidanceController()
     command = {
         "throttle": 0.4,
@@ -159,8 +165,7 @@ def test_learned_residual_is_neutral_when_path_is_clear():
         command,
         {"tracks": []},
         speed_kmh=4.0,
-        policy_action=np.asarray([-1.0, 1.0], dtype=np.float32),
-        policy_name="sac",
+        policy_action=np.asarray([1.0, 0.0], dtype=np.float32),
     )
     assert adjusted["throttle"] == command["throttle"]
     assert adjusted["brake"] == command["brake"]
@@ -169,10 +174,8 @@ def test_learned_residual_is_neutral_when_path_is_clear():
     assert info["steer_residual"] == 0.0
 
 
-def test_pedestrian_proximity_stop_overrides_policy_with_full_brake():
-    controller = DynamicAvoidanceController(
-        pedestrian_hard_stop_distance_m=2.5,
-    )
+def test_near_pedestrian_does_not_override_qlearning_normal():
+    controller = DynamicAvoidanceController()
     pedestrian = {
         "object_id": 71,
         "class_name": "pedestrian",
@@ -197,21 +200,16 @@ def test_pedestrian_proximity_stop_overrides_policy_with_full_brake():
         command,
         {"tracks": [pedestrian]},
         speed_kmh=0.0,
-        policy_action=np.asarray([1.0, 1.0], dtype=np.float32),
-        policy_name="sac",
+        policy_action=np.asarray([1.0, 0.0], dtype=np.float32),
     )
-    assert adjusted["throttle"] == 0.0
-    assert adjusted["brake"] == 1.0
+    assert adjusted["throttle"] == command["throttle"]
+    assert adjusted["brake"] == command["brake"]
     assert adjusted["steer"] == command["steer"]
-    assert info["pedestrian_hard_stop"]
-    assert info["safety_reason"] == "pedestrian-proximity"
+    assert not info["q_stop_gate"]
 
 
-def test_disabled_safety_shield_reports_hazard_without_overriding_policy():
-    controller = DynamicAvoidanceController(
-        pedestrian_hard_stop_distance_m=2.5,
-        safety_shield_enabled=False,
-    )
+def test_controller_info_has_q_flags_and_no_safety_shield_fields():
+    controller = DynamicAvoidanceController()
     pedestrian = {
         "object_id": 72,
         "class_name": "pedestrian",
@@ -235,25 +233,27 @@ def test_disabled_safety_shield_reports_hazard_without_overriding_policy():
     adjusted, info = controller.apply(
         command,
         {"tracks": [pedestrian]},
-        speed_kmh=0.0,
+        speed_kmh=7.2,
         policy_action=np.asarray([1.0, 0.0], dtype=np.float32),
-        policy_name="qlearning",
     )
-    assert adjusted["throttle"] > 0.0
-    assert adjusted["brake"] == 0.0
-    assert not info["emergency_stop"]
-    assert not info["pedestrian_hard_stop"]
-    assert info["pedestrian_hazard_detected"]
-    assert not info["safety_shield_enabled"]
-    assert info["safety_reason"] == ""
-    assert info["safety_hazard_reason"] == "pedestrian-proximity"
-    assert "SHIELD-OFF" in adjusted["status"]
+    assert adjusted["throttle"] == command["throttle"]
+    assert math.isfinite(info["min_ttc_s"])
+    assert info["risk_count"] >= 1
+    assert not info["q_stop_gate"]
+    for removed_key in (
+        "emergency_stop",
+        "pedestrian_hard_stop",
+        "pedestrian_hazard_detected",
+        "ttc_hazard_detected",
+        "safety_shield_enabled",
+        "safety_reason",
+        "safety_hazard_reason",
+    ):
+        assert removed_key not in info
 
 
 def test_qlearning_stop_gate_is_immediate_for_stationary_proximity():
-    controller = DynamicAvoidanceController(
-        safety_shield_enabled=False,
-    )
+    controller = DynamicAvoidanceController()
     pedestrian = {
         "object_id": 73,
         "class_name": "pedestrian",
@@ -279,14 +279,36 @@ def test_qlearning_stop_gate_is_immediate_for_stationary_proximity():
         {"tracks": [pedestrian]},
         speed_kmh=0.0,
         policy_action=np.asarray([-1.0, 0.0], dtype=np.float32),
-        policy_name="qlearning",
     )
     assert adjusted["throttle"] == 0.0
     assert adjusted["brake"] == 1.0
     assert info["speed_scale"] == 0.0
     assert info["q_stop_gate"]
-    assert not info["emergency_stop"]
     assert "qlearning STOP" in adjusted["status"]
+
+
+def test_invalid_q_action_fails_closed_without_policy_fallback():
+    controller = DynamicAvoidanceController()
+    command = {
+        "throttle": 0.5,
+        "brake": 0.0,
+        "steer": 0.2,
+        "reverse": False,
+        "planned_speed_kmh": 5.0,
+        "status": "AUTO",
+    }
+    adjusted, info = controller.apply(
+        command,
+        {"tracks": []},
+        speed_kmh=2.0,
+        policy_action=np.asarray([0.0, 0.5], dtype=np.float32),
+    )
+    assert adjusted["throttle"] == 0.0
+    assert adjusted["brake"] == 1.0
+    assert adjusted["steer"] == command["steer"]
+    assert info["policy"] == "qlearning"
+    assert info["policy_fail_closed"]
+    assert "FAIL-CLOSED" in adjusted["status"]
 
 
 def test_policy_observation_and_predicted_bev_have_fixed_shapes():

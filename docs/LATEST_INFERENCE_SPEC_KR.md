@@ -10,7 +10,7 @@
   -> 주차 슬롯·차량 ego-BEV
 
 128채널 Semantic LiDAR
-  -> 정적 점유·차량 표면 보강
+  -> 정적·차량 내부 점유 계층
   -> 보행자 actor ID 분리와 프레임 간 추적
   -> 위치·속도·진행 방향·TTC
 
@@ -23,7 +23,7 @@ CVT + LiDAR BEV
   -> CARLA VehicleControl
 ```
 
-CVT 입력은 4개 RGB이며 Semantic LiDAR는 CVT 신경망 입력이 아니다. LiDAR는 CVT 출력 이후의 점유·안전·동적 보행자 계층으로 사용한다.
+CVT 입력은 4개 RGB이며 Semantic LiDAR는 CVT 신경망 입력이 아니다. LiDAR는 CVT 출력 이후의 내부 점유와 보행자 추적 계층으로 사용한다. 화면에는 CVT 차량과 LiDAR 보행자만 표시한다.
 
 ## 2. 센서 사양
 
@@ -41,7 +41,7 @@ CARLA는 synchronous mode와 0.05초 fixed delta로 실행한다. 동일 frame I
 
 ## 3. 주차 인식과 경로 생성
 
-권장 CVT는 Model 5 EfficientNet-V2-L epoch 22 체크포인트다. 4개 카메라 특징을 cross-view attention으로 결합해 주차 슬롯과 차량 폴리곤을 ego-BEV에 출력한다.
+라이브 CVT는 Model 5 EfficientNet-V2-L epoch 22 체크포인트로 고정한다. 4개 카메라 특징을 cross-view attention으로 결합해 주차 슬롯과 차량 폴리곤을 ego-BEV에 출력한다. 다른 체크포인트를 넘기는 실행 인자와 런타임 모델 전환 키는 제공하지 않는다.
 
 사용자가 BEV의 초록 슬롯을 선택하면 차량 제원과 LiDAR 점유를 반영한 Hybrid A*가 경로를 만든다. 최종 구간에는 슬롯 중심을 향한 직선 후진 terminal dock을 붙이고, 곡률·기어 전환·가감속 한계를 반영해 시간 매개화한다.
 
@@ -106,12 +106,10 @@ CARLA 추론에서는 epsilon이 0이며 매 LiDAR 갱신마다 `argmax Q(state,
 CARLA Town05 서버와 CVT worker가 준비된 상태에서 다음처럼 실행한다.
 
 ```powershell
-.\start_latest.ps1 `
-  --dynamic-policy-mode qlearning `
-  --no-dynamic-safety-shield
+.\start_latest.ps1
 ```
 
-`--no-dynamic-safety-shield`는 Q-table 자체의 결정을 관찰하는 연구·비교 옵션이다. 이 모드에서는 규칙 기반 TTC 1.15초/근접 보행자 강제 정지가 Q 결과를 덮어쓰지 않는다. 실제 안전 운용을 보증하는 옵션이 아니며 CARLA 시뮬레이션 검증용이다.
+별도 규칙 기반 TTC·근접 보행자 safety shield는 제거했다. TTC와 최근접 거리는 Q 상태와 화면·로그용 지표로만 사용되며, 유효한 Q 출력에서는 `normal` 또는 `stop` 결정만 차량 제어에 반영된다.
 
 기본 체크포인트:
 
@@ -119,25 +117,25 @@ CARLA Town05 서버와 CVT worker가 준비된 상태에서 다음처럼 실행�
 checkpoints/dynamic_avoidance_qlearning_stop_gate/best.npz
 ```
 
+동적 장애물 정책은 Q-learning으로 고정된다. Q 체크포인트가 없으면 추론기 시작을 중단하고, 실행 중 Q 액션이 누락되거나 `normal/stop` 형식이 아니면 브레이크 1.0의 fail-closed 정지를 적용한다. 별도 정책 워커, 규칙 정책 fallback, 정책 전환 키는 사용하지 않는다.
+
 ## 7. 조작
 
 | 입력 | 기능 |
 |---|---|
 | `R` | CVT + LiDAR 동기 추론 |
 | BEV 초록 슬롯 클릭 | 해당 슬롯 자동주차 시작 |
-| `Q` | SAC → Q-learning → rule 정책 순환 |
 | 우클릭 | 가로 방향 ±2m 왕복 보행자 생성 |
 | `Alt`+우클릭 | 정지 보행자 생성 |
 | 휠 클릭 | 정지 보행자 생성 |
 | `Ctrl`+우클릭 | 가까운 클릭 생성 객체 삭제 |
-| `1`~`5` | CVT 모델 전환 |
 | `W/S/A/D/Space` | 수동 제어 및 자동주차 해제 |
 
 HUD의 `q=normal` 또는 `q=stop`으로 Q 선택을 확인한다. `DYN qlearning STOP`은 Q-table의 stop이 실제 브레이크 명령으로 적용됐다는 뜻이다.
 
 ## 8. 주요 로그
 
-- `autopark_control_log.csv`: 경로 추종, Q 상태·액션·값, speed scale, brake와 safety-shield 상태
+- `autopark_control_log.csv`: 경로 추종, Q 상태·액션·값, speed scale, Q stop/fail-closed 상태와 brake
 - `dynamic_obstacle_log.csv`: LiDAR frame, 보행자 트랙 ID·위치·속도·방향, tag 보정 수
 - `inference_log.csv`: CVT 슬롯·차량 결과와 LiDAR 융합 통계
 - `parking_benchmark_episodes.csv`: 목표 pose, 최종 오차, 충돌, 완료 시간
@@ -147,14 +145,14 @@ HUD의 `q=normal` 또는 `q=stop`으로 Q 선택을 확인한다. `DYN qlearning
 - Q-learning은 `normal/stop`만 선택하므로 보행자를 우회할 수 없다.
 - 일정 속도 예측이므로 보행자의 급가속과 방향 전환 의도를 예측하지 않는다.
 - Q 결과는 합성 보행자 환경에서 학습했으며 CARLA 실차 안전 인증이 아니다.
-- 정지 보행자가 계속 경로를 막으면 안전하게 멈춘 채 timeout이 발생할 수 있다.
+- 정지 보행자가 계속 경로를 막고 Q가 `stop`을 유지하면 차량도 정지한 채 진행되지 않는다.
 - Semantic LiDAR의 actor ID와 tag는 시뮬레이터 메타데이터지만 속도는 actor GT velocity가 아니라 LiDAR 중심점 이동으로 추정한다.
 
 ## 10. 구현 파일
 
 | 파일 | 역할 |
 |---|---|
-| `scripts/run_caa_grid_cvt_parking_inference.py` | 센서 동기화, UI, 정책 전환, 로그, CARLA 제어 |
+| `scripts/run_caa_grid_cvt_parking_inference.py` | Model 5 센서 동기화, Q 정책 적용, 로그, CARLA 제어 |
 | `scripts/dynamic_obstacle_avoidance.py` | 보행자 추적, 속도·방향·TTC, 제어 결합 |
 | `scripts/dynamic_avoidance_qlearning.py` | 상태 이산화, 2액션 Q-table, prior, 저장·로드 |
 | `scripts/train_dynamic_avoidance_qlearning.py` | 리워드 shaping, epsilon-greedy 학습·평가 |

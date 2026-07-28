@@ -20,8 +20,6 @@ if (-not (Test-Path -LiteralPath $Checkpoint)) {
 Set-Location -LiteralPath $Repo
 try {
     $inferenceArgs = @(
-        "--checkpoint", $Checkpoint,
-        "--checkpoint-5", $Checkpoint,
         "--worker-mode", "windows"
     )
     if ($env:CVT_WORKER_PYTHON) {

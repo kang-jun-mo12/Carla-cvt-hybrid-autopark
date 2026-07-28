@@ -7,7 +7,6 @@ and decoded parking/vehicle polygons.
 """
 
 import argparse
-import gc
 import io
 import json
 import math
@@ -38,7 +37,12 @@ from train_caa_grid_cvt_parking import (  # noqa: E402
 )
 
 
-DEFAULT_CHECKPOINT = ROOT / "checkpoints" / "caa_grid_cvt_parking_v2l_resnet_decoder_ubuntu" / "best.pt"
+DEFAULT_CHECKPOINT = (
+    ROOT
+    / "checkpoints"
+    / "caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719"
+    / "best.pt"
+)
 DEFAULT_AUTHKEY = b"caa-grid-cvt"
 CAMERA_MEAN = np.asarray([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 CAMERA_STD = np.asarray([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
@@ -840,25 +844,6 @@ def serve(args):
                     cmd = msg.get("cmd")
                     if cmd == "ping":
                         conn.send(model_status(model, cfg, calibration, checkpoint, checkpoint_path))
-                    elif cmd == "load":
-                        try:
-                            next_checkpoint_path = msg.get("checkpoint")
-                            if not next_checkpoint_path:
-                                raise ValueError("missing checkpoint")
-                            old_model = model
-                            model = None
-                            del old_model
-                            gc.collect()
-                            if device.type == "cuda":
-                                torch.cuda.empty_cache()
-                            model, cfg, calibration, checkpoint, device = load_model_from_path(
-                                next_checkpoint_path,
-                                device,
-                            )
-                            checkpoint_path = str(next_checkpoint_path)
-                            conn.send(model_status(model, cfg, calibration, checkpoint, checkpoint_path))
-                        except Exception as exc:
-                            conn.send({"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
                     elif cmd == "predict":
                         try:
                             conn.send(predict_message(model, cfg, device, msg, args))

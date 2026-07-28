@@ -154,7 +154,7 @@ def parse_args():
     parser.add_argument("--town", default="Town05")
     parser.add_argument("--no-load-world", action="store_true")
     parser.add_argument("--fps", type=int, default=20)
-    parser.add_argument("--checkpoint", default=live.DEFAULT_CHECKPOINT_5)
+    parser.add_argument("--checkpoint", default=live.DEFAULT_MODEL5_CHECKPOINT)
     parser.add_argument("--worker-mode", choices=("wsl", "windows"), default="windows")
     parser.add_argument("--wsl-distro", default="Ubuntu-24.04")
     parser.add_argument("--wsl-user", default="root")

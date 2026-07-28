@@ -1,394 +1,246 @@
-# CARLA CVT + Semantic LiDAR Hybrid A* Auto Parking
+# CARLA Model 5 CVT + Q-learning 자동주차
 
-CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으로 변환하고, semantic LiDAR 장애물 계층과 결합해 사용자가 선택한 빈 주차 슬롯까지 Hybrid A* 경로를 생성·추종하는 자동주차 추론기입니다.
+CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 차량을 찾고, 사용자가 고른 주차칸까지 Hybrid A* 경로를 만들어 자동으로 주차하는 프로젝트입니다. 주차 도중에는 Semantic LiDAR로 보행자를 매 프레임 추적하고, tabular Q-learning이 기존 주차 제어를 계속 통과시킬지 즉시 정지시킬지를 결정합니다.
 
-이 저장소는 2026-07-28 기준 라이브 추론 코드와 문서를 정리한 공개용 패키지입니다. 권장 CVT 모델은 전체 날씨 통합 데이터로 학습한 Model 5이며, 최신 추론기는 Semantic LiDAR 보행자 추적과 Q-learning 정지 게이트를 함께 지원합니다.
+현재 공개 추론기는 **CVT Model 5 하나**와 **Q-learning `normal/stop` 정책 하나**만 사용합니다. 예전 모델 선택 기능, 다중 행동 Q-learning, 규칙 기반 TTC safety shield는 현재 추론 경로에 없습니다.
 
-## 최종 결과 한눈에 보기
+![현재 Model 5 + Hybrid A* + Q-learning STOP 실제 실행 화면](docs/assets/live_qlearning_stop_gate.png)
 
-| 항목 | 최종 결과 |
-|---|---:|
-| 모델 | Model 5, EfficientNet-V2-L, best epoch 22 |
-| 학습 / 검증 데이터 | 51,376 / 2,160 samples |
-| 고정 폐루프 시험 | CARLA 0.9.15, Town05, 16 slots × 6 poses = 96 episodes |
-| End-to-end TSR | **97.917% (94/96)** |
-| 검출 후 경로·주차 성공률 | **100% (94/94)** |
-| Collision / Outbound | **0 / 0** |
-| APE / AOE | **0.448m / 1.066°** |
-| APT / AIT | **27.029s / 0.067s** |
+> 2026-07-28 실제 추론기에서 직접 저장한 화면입니다. 뒤 카메라의 보행자가 BEV에 자홍색으로 표시되고, 이동 방향은 주황색 화살표로 예측됩니다. 경로 추종 중 Q-table이 `stop`을 선택해 HUD에 `DYN qlearning STOP`이 표시된 순간입니다.
 
-> `94/94`는 CVT가 목표 슬롯을 검출해 planner가 실제로 호출된 경우만 본 진단 수치입니다. 공식 end-to-end TSR은 검출 실패 2회를 포함한 `94/96`입니다.
+## 이 프로젝트가 하는 일
 
-![실제 Model 5 라이브 추론 화면](docs/assets/live_cvt_semantic_lidar_inference.png)
+| 단계 | 입력 | 결과 |
+|---|---|---|
+| 주차 공간 인식 | RGB 카메라 4개 | Model 5가 주차칸과 차량을 ego-BEV 폴리곤으로 출력 |
+| 목표 선택 | 사용자가 초록색 빈 주차칸 클릭 | 주차칸 중심과 최종 차량 방향 결정 |
+| 경로 계획 | 선택 주차칸, 차량 제원, 내부 LiDAR 점유 | Hybrid A*가 전진·후진 경로와 최종 후진 진입 구간 생성 |
+| 경로 추종 | 현재 차량 자세와 시간 경로 | 조향, 가속, 브레이크 기본 명령 생성 |
+| 보행자 추적 | 128채널 Semantic LiDAR | 보행자 위치·속도·이동 방향·TTC 추정 |
+| 동적 정지 판단 | 보행자 상태와 기본 주차 명령 | Q-learning이 `normal` 또는 `stop` 선택 |
+| 차량 제어 | 기본 명령 + Q stop gate | `normal`은 그대로 진행, `stop`은 `throttle=0`, `brake=1.0` |
 
-위 이미지는 저장된 실제 라이브 추론 snapshot입니다. 상단은 동기화된 전·후·좌·우 RGB 입력이고, 하단은 ego 중심 Prediction BEV입니다. 초록 폴리곤은 빈 주차 슬롯, 빨강은 차량, 주황 점은 semantic LiDAR가 확인한 차량 표면입니다.
+사용자 입장에서의 동작은 간단합니다.
 
-## 실제 추론 데모 영상
-
-2026-07-28에 녹화한 CARLA 라이브 추론 영상 6개를 [데모 영상 Release](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/tag/demo-2026-07-28)에 공개했습니다. 저장소를 복제할 때 대용량 영상까지 내려받지 않도록 영상 원본은 Git 커밋이 아닌 Release 자산으로 제공합니다.
-
-| 녹화 시각 | 길이 | 영상 내용 | 원본 영상 |
-|---|---:|---|---|
-| 13:15:05 | 00:48 | 일반 주차 | [MP4 (91.56MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.15.05.01.mp4) |
-| 13:17:14 | 01:00 | 움직이는 보행자 추가 후 주차 | [MP4 (115.00MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.17.14.02.mp4) |
-| 13:19:25 | 01:05 | 날씨 변화 환경에서 CVT 성능 확인 | [MP4 (125.15MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.19.25.04.mp4) |
-| 13:22:05 | 00:36 | 악천후와 움직이는 보행자가 함께 존재할 때 주차 | [MP4 (72.41MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.22.05.06.mp4) |
-| 13:31:41 | 00:45 | 평행주차 | [MP4 (86.77MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.31.41.07.mp4) |
-| 13:58:27 | 00:30 | 전진으로 시작하는 주차 | [MP4 (58.85MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.58.27.08.mp4) |
-
-## 주요 기능
-
-- 4카메라 CAA-grid CVT 주차 슬롯·차량 인식
-- 실행 중 `1/2/3/4/5` 키로 체크포인트 즉시 전환
-- Model 5 전체 날씨 통합 체크포인트 지원
-- 128채널 CARLA semantic LiDAR 동기화
-- 정적 구조물·차량·보행자·동적 객체를 구분한 LiDAR BEV 표시
-- CVT 차량 폴리곤과 LiDAR 실측 차량 표면·비차량 장애물을 결합한 경로 계획
-- LiDAR 점유에 따른 빈 슬롯 재판정
-- BEV의 초록색 빈 슬롯을 클릭해 목표 선택
-- Tesla Model 3 물리 제원 기반 Hybrid A* 경로 생성
-- 전진/후진 기어 구간과 정밀 terminal reverse docking
-- 매 tick 현재 ego-BEV로 경로를 재투영하는 폐루프 추종
-- Pure Pursuit, 계획 조향 feed-forward, yaw 보정 결합
-- 곡률·기어·가속·감속을 반영한 시간 매개화 trajectory
-- 종단 `TRACK → INSERT → ALIGN → STOP` 제어
-- Semantic LiDAR actor ID를 이용한 보행자 프레임 간 추적과 이동 방향·속도 추정
-- 0/0.5/1/2초 등속도 보행자 궤적과 TTC 위험을 BEV에 표시
-- `17,280 상태 × 2 행동(normal/stop)` tabular Q-learning 정지 게이트
-- Q-learning `stop` 선택 시 평활화 없이 `throttle=0`, `brake=1.0` 적용
-- 실행 중 CARLA 날씨 변경과 이동·정지 보행자 및 정적 객체 생성·삭제
-- 4카메라, CVT BEV, LiDAR 객체, 경로 및 제어 로그 저장
-
-## 저장소 구성
-
-```text
-.
-├─ scripts/
-│  ├─ run_caa_grid_cvt_parking_inference.py
-│  ├─ evaluate_caa_grid_cvt_parking_benchmark.py
-│  ├─ summarize_parking_benchmark.py
-│  ├─ parking_data_collector.py
-│  ├─ train_caa_grid_cvt_parking.py
-│  ├─ caa_grid_cvt_parking_inference_worker.py
-│  ├─ lidar_static_bev.py
-│  ├─ live_cvt_hybrid_astar.py
-│  ├─ hybrid_astar_8ch_bev.py
-│  ├─ carla_hybrid_path_follower.py
-│  ├─ dynamic_obstacle_avoidance.py
-│  ├─ dynamic_avoidance_qlearning.py
-│  ├─ dynamic_avoidance_training_env.py
-│  ├─ train_dynamic_avoidance_qlearning.py
-│  └─ ...
-├─ tests/                            # 추론·LiDAR·플래너 회귀 테스트
-├─ docs/                             # 전체 구조와 CARLA 차량 명세
-├─ config/lidar_collection.json      # 128채널 semantic LiDAR 설정
-├─ checkpoints/                      # 설정 파일과 가중치 배치 안내
-├─ start_latest.ps1                  # 권장: Model 5 실행
-├─ start_model5.ps1
-├─ start_model4.ps1
-├─ run_caa_grid_cvt_parking_inference.ps1
-├─ run_paper_benchmark.ps1           # 논문식 96/384회 자동 평가
-├─ run_carla_python370.ps1
-├─ requirements-carla370.txt
-└─ requirements-worker.txt
-```
-
-## 모델 슬롯
-
-| 키 | 모델 | 체크포인트 디렉터리 |
-|---:|---|---|
-| `1` | V2L base | `caa_grid_cvt_parking_v2l_pretrained_ubuntu` |
-| `2` | ResNet Stage 2 | `caa_grid_cvt_parking_v2l_resnet_decoder_ubuntu` |
-| `3` | ResNet + polygon GIoU | `caa_grid_cvt_parking_v2l_resnet_polygiou_fixed_ubuntu` |
-| `4` | New-data Stage 3 | `caa_grid_cvt_parking_v2l_resnet_polygiou_newdata_ext4_ubuntu` |
-| `5` | Full-weather Stage 3 | `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719` |
-
-`start_latest.ps1`과 `start_model5.ps1`은 Model 5로 시작합니다. 실행 중 다른 슬롯 키를 누르면 해당 체크포인트를 워커가 다시 로드합니다.
-
-## 데이터 수집과 라벨 생성
-
-학습 데이터는 CARLA `Town05` 주차장에서 `scripts/parking_data_collector.py`로 직접 수집했습니다. 시뮬레이터를 20 FPS로 진행하면서 동일한 CARLA frame ID의 전·후·좌·우 RGB를 묶어 한 샘플로 저장합니다. 카메라는 모두 `400×300`, FOV `100°`이고, 차량 고정 extrinsic과 pinhole intrinsic을 샘플 calibration에 함께 기록합니다. CARLA 서버를 Town05로 실행한 뒤 수집기는 다음처럼 시작할 수 있습니다.
-
-```powershell
-.\.python370\python.exe scripts\parking_data_collector.py
-```
-
-수집 UI에서 `R`은 연속 기록 시작/종료, `P`는 one-shot sample, `C`/`Shift+C`는 날씨 전환, `1`/`2`는 좌·우 수집 side 지정에 사용됩니다.
-
-수집은 다음 순서로 이루어집니다.
-
-1. Town05 주차장에 ego Tesla Model 3와 여러 종류의 정지 차량을 배치하고, 위치·방향·빈 슬롯·주변 장애물 구성을 바꿉니다.
-2. `R` 연속 기록 또는 `P` one-shot 캡처로 4개 RGB, 차량 pose/control, 날씨, collision 상태와 sensor frame ID를 동기 저장합니다.
-3. CARLA actor bounding box와 수동 검증한 Town05 슬롯 geometry를 ego 좌표계로 변환해 `parking`/`vehicle` 폴리곤을 생성합니다. 따라서 학습 라벨은 사람이 이미지에 직접 박스를 그린 값이 아니라 simulator ground truth에서 자동 생성된 metric BEV 라벨입니다.
-4. 각 폴리곤을 `20×20m`, `0.1m/pixel` BEV와 `16×16` detection grid에 rasterize해 segmentation, center heatmap, objectness, class, corner offset, corner visibility target을 만듭니다.
-5. Clear/Cloudy/Wet/Rain과 Noon/Sunset/Night 조합을 순환해 재수집하고, 고정 calibration 검사와 유효 target 검사를 통과한 샘플만 최종 manifest에 넣습니다.
-
-샘플 하나의 저장 구조는 다음과 같습니다.
-
-```text
-<scene>/
-├─ images/{front,rear,left,right}/000000.png
-├─ targets/000000.npz                 # 학습용 dense/polygon tensors
-├─ labels/000000.json                 # ego-BEV polygon과 원본 객체 정보
-├─ calib/sensor_config.json           # 카메라/LiDAR intrinsic·extrinsic
-├─ calib/{camera_intrinsics,camera_extrinsics,lidar_extrinsic}.json
-└─ slot_map/parking_slots.json
-```
-
-![실제 학습 샘플: 4개 RGB와 LiDAR BEV](docs/assets/training_sample_4cam_lidar_bev.png)
-
-위 이미지는 실제 수집 sample을 읽어 만든 검수 화면입니다. Model 5 신경망에는 4개 RGB만 입력되며, 가운데 아래 LiDAR BEV는 센서 정합과 장애물 라벨을 사람이 확인하기 위한 시각화입니다. 라이브 시스템에서도 semantic LiDAR는 CVT 입력이 아니라 별도의 점유·안전 계층으로 사용됩니다.
-
-### 최종 데이터셋 구성
-
-| 구성 | 샘플 수 | 사용 방식 |
-|---|---:|---|
-| 기존 normal-color 수집분 | 10,672 | train에 통합 |
-| 연속 full-weather 수집분 | 42,864 | weather-balanced split |
-| 전체 유효 샘플 | **53,536** | calibration/target 검증 통과 |
-| 최종 train | **51,376** | 최적화 |
-| 최종 validation | **2,160** | 12개 날씨 × 각 180장 |
-
-검증 날씨는 `ClearNight`, `ClearNoon`, `ClearSunset`, `CloudyNight`, `CloudySunset`, `HardRainNight`, `HardRainNoon`, `MidRainyNight`, `WetCloudyNight`, `WetCloudySunset`, `WetNight`, `WetSunset`이며 각각 정확히 180장입니다. 원본 데이터와 대용량 manifest는 용량 때문에 저장소에 포함하지 않습니다. 학습 하이퍼파라미터, manifest 이름과 카메라/BEV 명세는 Model 5의 [config.json](checkpoints/caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/config.json)에 고정했고, 최종 split 수는 이 README에 기록했습니다.
+1. 추론기를 실행하고 `R`을 누릅니다.
+2. Model 5가 4개 카메라를 읽어 빈 주차칸을 초록색으로 표시합니다.
+3. 원하는 초록 주차칸을 클릭합니다.
+4. Hybrid A*가 차량 크기와 장애물 점유를 확인해 주차 경로를 만듭니다.
+5. 차량이 경로를 따라 전진·후진하며 슬롯 안으로 들어갑니다.
+6. 매 LiDAR 프레임마다 보행자를 추적하고 Q-table을 조회합니다.
+7. Q가 `stop`을 선택하면 즉시 완전 제동하고, 다시 `normal` 상태가 되면 기존 주차 제어를 이어갑니다.
 
 ## 전체 파이프라인
 
 ```mermaid
 flowchart LR
-    A["전·후·좌·우 RGB<br/>4 × 400×300"] --> B["EfficientNet-V2-L<br/>다중 스케일 특징"]
-    B --> C["카메라·기하 임베딩<br/>Cross-view attention"]
-    C --> D["BEV tokens<br/>16×16×264"]
-    D --> E["Segmentation·Center·Polygon heads"]
-    E --> F["주차 슬롯·차량 후처리<br/>빈 슬롯 판정"]
-    G["128채널 Semantic LiDAR"] --> H["비차량 장애물<br/>점유 계층"]
-    F --> I["CVT + LiDAR 융합"]
-    H --> I
-    I --> J["Hybrid A* + Reeds-Shepp"]
-    J --> K["속도 궤적 + 폐루프 추종"]
-    K --> L["CARLA VehicleControl"]
+    CAM["전·후·좌·우 RGB<br/>4 × 400×300"] --> CVT["CVT Model 5<br/>EfficientNet-V2-L"]
+    CVT --> BEV["주차칸·차량<br/>ego-BEV"]
+    BEV --> CLICK["사용자가<br/>빈 슬롯 선택"]
+
+    LIDAR["128채널<br/>Semantic LiDAR"] --> OCC["정적·차량<br/>내부 점유"]
+    CLICK --> PLAN["Hybrid A*<br/>+ 최종 후진 진입"]
+    OCC --> PLAN
+    PLAN --> FOLLOW["시간 경로 추종<br/>기본 차량 제어"]
+
+    LIDAR --> PED["보행자 분리·추적<br/>위치·속도·방향"]
+    PED --> STATE["TTC·거리 등<br/>17,280개 상태"]
+    STATE --> Q["Q-table<br/>normal / stop"]
+
+    FOLLOW --> GATE["Q stop gate"]
+    Q --> GATE
+    GATE --> CONTROL["CARLA<br/>VehicleControl"]
 ```
 
-CVT 신경망의 입력은 4개 RGB 카메라입니다. Semantic LiDAR는 신경망 입력이 아니라 CVT 후처리 결과와 결합되는 별도 안전·점유 계층이며, CVT 차량 폴리곤의 경계를 실측 표면으로 보강하고 보행자와 정적·동적 비차량 장애물을 경로 계획에 반영합니다.
+여기서 중요한 점은 다음 세 가지입니다.
 
-### 실제 추론과 주차 동작
+- Model 5의 신경망 입력은 **RGB 카메라 4개뿐**입니다. LiDAR를 CVT 입력에 섞지 않습니다.
+- CVT가 찾은 차량은 계속 BEV에 표시합니다. LiDAR가 본 차량과 정적 물체는 경로 충돌 검사에는 쓰지만 동적 화면 레이어에는 표시하지 않습니다.
+- TTC와 최근접 거리는 Q 상태와 HUD를 만드는 값입니다. 별도 규칙이 Q 결정을 덮어쓰지 않습니다.
 
-1. 사용자가 `R`을 누르면 차량을 잠시 정지시키고 동일 frame의 4개 RGB와 semantic LiDAR를 확보합니다.
-2. Python 3.11 CUDA worker가 RGB를 정규화해 Model 5를 실행하고, segmentation/center/polygon 출력을 metric ego-BEV의 주차 슬롯과 차량 폴리곤으로 decode합니다.
-3. 라이브 프로세스가 LiDAR 점유와 CVT 결과를 융합합니다. 차량 표면은 LiDAR로 보강하고, 보행자·구조물·동적 물체가 겹친 슬롯은 선택 불가로 바꿉니다.
-4. 사용자가 초록 슬롯을 클릭하면 목표 pose와 진입 edge를 정하고, Tesla Model 3의 wheelbase·track·조향 한계를 반영한 Hybrid A* 후보를 탐색합니다.
-5. analytic expansion/Reeds–Shepp 연결, 충돌 검사, 주차장 경계 guard와 terminal reverse docking으로 후보를 검증합니다. 쉬운 장면은 빠르게 끝내고, far/경계 장면만 단계적 recovery를 사용합니다.
-6. 최종 경로를 기어·곡률에 따라 시간 매개화하고, 매 CARLA tick 현재 ego pose로 다시 투영해 Pure Pursuit와 조향 feed-forward로 추종합니다.
-7. `TRACK → INSERT → ALIGN → STOP` 상태를 지나 목표 슬롯 기준 횡·종·yaw 오차가 모두 허용치에 들면 주차를 종료합니다.
+## 실제 화면 읽는 법
 
-![실제 8채널 BEV Hybrid A* 경로 생성 결과](docs/assets/hybrid_astar_parking_path.png)
+### 1. Model 5가 주차칸을 찾은 직후
 
-위 그림은 실제 수집 장면에서 생성한 경로 검수 결과입니다. 왼쪽 큰 BEV에서 청록은 ego 시작 차체, 노랑은 목표 차체, 파랑/주황은 전진/후진 경로, 자홍 원은 기어 전환점입니다. 오른쪽은 planner가 받은 8개 BEV 채널을 분리해 보여줍니다. 이 화면은 경로의 차체 sweep, clearance와 최종 정렬을 회귀 검증할 때 사용했습니다.
+![현재 Model 5의 4카메라 입력과 주차칸·차량 BEV](docs/assets/live_model5_inference_overview.png)
 
-## Model 5 상세
+왼쪽은 현재 차량의 전·후·좌·우 카메라이고, 오른쪽은 차량 중심 BEV입니다. 이 화면에서 사용자가 초록 주차칸 하나를 클릭하면 자동주차가 시작됩니다.
 
-현재 권장 모델인 Model 5는 4개 카메라의 다중 시점 특징을 기하 임베딩과 cross-view attention으로 결합해 ego 중심 BEV를 생성합니다.
-
-| 항목 | Model 5 설정 |
+| 화면 요소 | 의미 |
 |---|---|
-| 입력 | `front`, `rear`, `left`, `right` RGB, 카메라별 `400×300`, FOV `100°` |
-| 백본 | ImageNet 사전학습 `EfficientNet-V2-L`, feature endpoint `3,5` |
-| Cross-view 표현 | pinhole-ray 기하 임베딩 + camera/level embedding + multi-head attention |
-| BEV query | `16×16` queries, `d_model=264`, attention heads `6`, FFN `1056` |
-| BEV 범위 | ego 기준 X/Y 각각 `-10~10m`, 총 `20×20m` |
-| 출력 BEV | `200×200`, `0.1m/pixel` |
-| 출력 클래스 | `parking`, `vehicle` 2클래스 sigmoid |
-| Dense heads | 2채널 segmentation + 2채널 center heatmap |
-| Polygon head | `1 anchor × 15 channels × 16×16` |
-| Polygon decoder | 264채널 ResNet decoder, 3 blocks |
-| 학습 파라미터 | `126,517,115`개, 약 `126.5M` |
+| 초록 폴리곤 | Model 5가 찾은 비어 있는 주차칸 |
+| 빨간 폴리곤 | Model 5가 찾은 차량 |
+| 노란 차량 | 현재 ego 차량 |
+| 청록·주황 경로 | 전진·후진 구간을 포함한 주차 경로 |
+| 자홍색 점·궤적 | LiDAR로 추적한 보행자의 현재·예측 위치 |
+| 주황색 화살표 | 프레임 간 LiDAR 중심점으로 추정한 보행자 이동 방향 |
+| `q=normal` / `q=stop` | 현재 상태에서 Q 값이 더 큰 행동 |
 
-Polygon head의 15개 채널은 objectness 1개, class 2개, 네 꼭짓점 offset 8개, 꼭짓점 visibility 4개로 구성됩니다. 현재 Model 5 체크포인트는 2클래스 모델입니다. 코드와 smoke test는 보행자를 포함한 3클래스 스키마 및 구형 체크포인트 전환을 지원하지만, 라이브 보행자 장애물 처리는 현재 semantic LiDAR 계층이 담당합니다.
+### 2. 경로가 만들어지는 방식
 
-## 학습 방법과 설정
+![8채널 BEV를 사용한 Hybrid A* 경로 생성 예시](docs/assets/hybrid_astar_parking_path.png)
 
-아래 값은 Model 5 `best.pt`의 체크포인트 메타데이터와 함께 저장된 설정을 기준으로 합니다.
+Hybrid A*는 점 하나만 움직이는 것이 아니라 Tesla Model 3의 길이, 폭, wheelbase, 최대 조향각을 반영한 차량 몸체로 충돌을 검사합니다. 경로 끝에는 주차칸 중심으로 곧게 후진하는 terminal dock을 붙입니다. 실행 중에는 경로를 현재 ego 좌표로 다시 투영하고 `TRACK → INSERT → ALIGN → STOP` 순서로 정밀하게 마무리합니다.
 
-학습기는 manifest의 train/validation 목록을 그대로 읽고, 첫 샘플의 calibration을 기준으로 모든 샘플의 camera intrinsic/extrinsic 오차가 `1e-4` 안인지 먼저 검사합니다. 4개 RGB를 ImageNet mean/std로 정규화한 뒤 공유 EfficientNet-V2-L에 통과시키고, 각 카메라 ray geometry와 feature level embedding을 더해 `16×16` BEV query가 cross-attention하도록 학습합니다. Dense segmentation/center head와 polygon head는 한 번의 forward에서 함께 최적화됩니다.
+주차 완료는 마지막 점에 가까워졌다는 이유로 바로 선언하지 않습니다. 위치·종방향·횡방향·yaw·저속 조건을 8 tick 연속 만족해야 종료하며, 실제 조향이 시작된 뒤의 wall-clock 시간 제한은 제거되어 마지막 정렬 전에 강제로 끝나지 않습니다.
 
-| 항목 | 값 |
+## 어떻게 구현했나
+
+### 카메라와 Model 5
+
+| 항목 | 현재 사양 |
+|---|---|
+| 카메라 | `front`, `rear`, `left`, `right` RGB 4개 |
+| 해상도 / FOV | 카메라별 `400×300`, `100°` |
+| 모델 | Model 5, EfficientNet-V2-L, best epoch 22 |
+| 학습 입력 | 51,376 samples |
+| 검증 입력 | 2,160 samples |
+| BEV 범위 | ego 기준 x/y 각각 `-10~10m` |
+| BEV 해상도 | `200×200`, `0.1m/pixel` |
+| 출력 클래스 | `parking`, `vehicle` |
+
+4개 카메라 특징에 카메라 위치와 ray geometry를 붙이고 cross-view attention으로 `16×16` BEV query를 만듭니다. 이후 segmentation, center, polygon head가 주차칸과 차량의 metric polygon을 출력합니다. 라이브 worker는 Python 3.11/CUDA에서 Model 5를 실행하고 CARLA 제어 프로세스는 Python 3.7에서 센서·차량을 관리합니다.
+
+### Semantic LiDAR와 보행자 방향
+
+| 항목 | 현재 사양 |
+|---|---|
+| 채널 / 범위 | 128채널, 36m |
+| 포인트 | 1,280,000 points/s |
+| 주기 | 20Hz (`sensor_tick=0.05s`) |
+| 수평 / 수직 FOV | 360° / -50°~8° |
+
+Semantic LiDAR의 `object_idx`와 semantic tag로 같은 보행자의 포인트를 묶습니다. 속도는 CARLA actor의 GT velocity를 그대로 읽지 않고, 연속 프레임의 LiDAR 포인트 중심이 world 좌표에서 얼마나 움직였는지로 계산합니다.
+
+```text
+측정 속도 = (현재 world 중심 - 이전 world 중심) / dt
+
+필터 속도 = 0.45 × 측정 속도 + 0.55 × 이전 속도
+```
+
+world 좌표에서 속도를 계산하기 때문에 ego 차량이 움직여도 정지 보행자에게 가짜 속도가 생기는 것을 줄일 수 있습니다. 현재 위치와 속도로 0, 0.5, 1, 2초 뒤 위치를 예측하고 BEV에 점·선·화살표로 표시합니다.
+
+Semantic tag와 actor ID는 CARLA 시뮬레이터 메타데이터입니다. 따라서 이 부분은 실제 센서용 point-cloud detector가 아니라 CARLA에서 동적 제어 구조를 검증하기 위한 구현입니다.
+
+### Q-learning Stop Gate
+
+현재 Q-learning은 우회 경로와 조향을 만들지 않습니다. 기존 Hybrid A* 제어를 통과시키거나 완전히 멈추게 하는 두 행동만 갖습니다.
+
+| 행동 | 뜻 | 차량에 적용되는 제어 |
+|---|---|---|
+| `normal` | 강화학습이 개입하지 않음 | 기존 throttle·steer·brake 유지 |
+| `stop` | 정지 게이트 닫힘 | `throttle=0`, `brake=1.0`, 기존 steer 유지 |
+
+`17,280개 상태`는 차량 주변을 17,280개 좌표 칸으로 나눈 뜻이 아닙니다. TTC, 진행 방향 거리, 횡방향 위치와 움직임, ego 속도, 전진/후진, 여유 거리, 보행자 수를 구간화해 만든 **17,280가지 상황 조합**입니다.
+
+```text
+TTC 4 × 진행 거리 4 × 횡 위치 5 × 횡 움직임 4
+× ego 속도 3 × 전진/후진 2 × 여유 거리 3 × 트랙 수 3
+= 17,280 states
+
+17,280 states × 2 actions = 34,560 Q values
+```
+
+학습 중에는 epsilon-greedy로 `normal/stop`을 탐색하고 다음 식으로 Q 값을 갱신했습니다.
+
+```text
+target = reward + gamma × max Q(next_state)
+Q(state, action) ← Q(state, action)
+                 + alpha × (target - Q(state, action))
+```
+
+| 학습 항목 | 값 |
 |---|---:|
-| 학습 샘플 | 51,376 |
-| 검증 샘플 | 2,160 |
-| 데이터 구성 | 전체 날씨 통합 manifest + 날씨 균형 검증 split |
-| Batch size | 6 |
-| 목표 epoch | 40 |
-| 현재 best epoch | 22 |
-| Optimizer | AdamW |
-| Learning rate | start `1.5e-4`, max `3.0e-4`, final `1.5e-5` |
-| Scheduler | OneCycle, warm-up 비율 `0.1` |
-| Weight decay | `1.0e-4` |
-| Mixed precision | CUDA BF16 AMP |
-| Gradient clipping | `1.0` |
-| Seed | 42 |
+| 전문가 선학습 | 50,000 steps |
+| epsilon-greedy 본 학습 | 250,000 steps |
+| `alpha` / `gamma` | 0.12 / 0.99 |
+| epsilon | 1.0 → 0.03, 첫 80%에서 감소 |
+| 실제 CARLA 추론 | epsilon 0, `argmax Q(state)` |
 
-Stage 3의 `val_loss`는 segmentation focal+dice, center heatmap, objectness, class, corner Smooth L1, polygon GIoU, visibility loss를 합한 가중 복합 손실입니다. 주요 가중치는 segmentation `1.0`, center `0.1`, objectness `0.75`, class `0.00625`, corner `0.05`, polygon GIoU `0.05`, visibility `0.003`입니다.
+핵심 보상은 위험한데 `stop`하면 `+8`, 위험한데 `normal`이면 `-18`, 안전한데 계속 `stop`하면 `-1`, 안전하게 `normal`이면 `+0.15`입니다. 그래서 무조건 멈추는 정책과 위험을 무시하는 정책을 모두 감점합니다. 자세한 상태 구간과 보상은 [Q-learning Stop Gate 문서](docs/Q_LEARNING_STOP_GATE_KR.md)에 정리되어 있습니다.
 
-실제 Model 5 설정과 동등한 학습 명령은 다음과 같습니다. 전체 옵션의 기준값은 체크인된 [Model 5 config](checkpoints/caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/config.json)입니다.
+Q 체크포인트가 없으면 추론기 시작을 중단합니다. 실행 중 Q 출력이 두 액션 형식과 다르면 다른 정책으로 바꾸지 않고 `brake=1.0`의 fail-closed 정지를 적용합니다.
 
-```bash
-python scripts/train_caa_grid_cvt_parking.py \
-  --sessions-root /mnt/c/CARLA_DATA/manual_cvt_samples/sessions \
-  --manifest reports/caa_grid_cvt_manifest_combined_full_weather_balanced_val_20260719_wsl.json \
-  --out-dir checkpoints/caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719 \
-  --backbone efficientnet_v2_l --backbone-endpoints 3,5 \
-  --class-names parking,vehicle --num-classes 2 --num-anchors 1 \
-  --class-activation sigmoid --poly-resnet-decoder \
-  --loss-stage 3 --loss-polygon-giou 0.05 \
-  --batch-size 6 --num-workers 12 --epochs 40 \
-  --resume checkpoints/caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/last.pt
-```
+## 학습 데이터
 
-학습은 `last.pt`에서 optimizer와 OneCycle scheduler 상태까지 복원할 수 있게 구현했습니다. 이번 최종 run은 epoch 19 체크포인트에서 재개해 epoch 22 validation에서 `0.04349132139339215`로 새 `best.pt`를 저장했습니다. 이후 epoch 23 초반에 중단되었지만 validation을 끝낸 더 나은 체크포인트가 아니므로 공개 추론기는 epoch 22 `best.pt`를 사용합니다.
+![실제 수집 샘플의 4카메라 입력과 검사용 LiDAR BEV](docs/assets/training_sample_4cam_lidar_bev.png)
 
-### 모델 발전 및 체크포인트 결과
+Model 5 데이터는 CARLA `Town05`에서 직접 수집했습니다. 한 sample에는 동일 frame ID의 카메라 4장, ego 자세와 제어, 날씨, calibration, 주차칸·차량 polygon label이 들어갑니다. label은 CARLA actor와 검증된 주차장 geometry를 ego 좌표로 변환해 생성합니다.
 
-| 슬롯 | 핵심 변경 | 학습/검증 샘플 | Best epoch | 저장된 `val_loss` |
-|---:|---|---:|---:|---:|
-| 1 | EfficientNet-V2-L 기본 decoder, Stage 2 | 3,519 / 885 | 39 | 0.112790 |
-| 2 | 3-block ResNet polygon decoder, Stage 2 | 3,519 / 885 | 19 | 0.134236 |
-| 3 | Polygon GIoU·visibility를 포함한 Stage 3 | 3,519 / 885 | 40 | 0.117928 |
-| 4 | 확장 데이터셋 Stage 3 | 8,448 / 2,198 | 34 | 0.087127 |
-| 5 | 전체 날씨 통합·균형 검증 Stage 3 | 51,376 / 2,160 | 22 | **0.043491** |
+위 이미지의 LiDAR BEV는 수집·정합 검사용입니다. Model 5 신경망에는 위쪽 RGB 4장만 입력되며, 라이브 Semantic LiDAR는 별도 보행자 추적과 경로 점유 계층에서 사용됩니다.
 
-슬롯별 데이터셋과 활성화된 loss 항목이 다르므로 위 `val_loss`를 동일 벤치마크의 순위처럼 직접 비교하면 안 됩니다. 이 표는 모델의 발전 과정과 각 체크포인트에 저장된 최적화 상태를 보여주기 위한 것입니다.
+| 데이터 구성 | sample 수 |
+|---|---:|
+| 전체 유효 sample | 53,536 |
+| train | 51,376 |
+| validation | 2,160 |
 
-## 성능 및 검증 결과
+Clear, Cloudy, Wet, Rain과 Noon, Sunset, Night 조합을 포함하며 검증 split은 12개 날씨에 각 180장씩 균형을 맞췄습니다.
 
-### 공식 폐루프 결과
+## 잘 구현됐는지 어떻게 확인했나
 
-| 지표 | 의미 | 실제 결과 |
-|---|---|---:|
-| TSR | 목표 슬롯 성공률 | **97.917% (94/96)** |
-| TFR | 목표 슬롯 실패율 | 0% |
-| NTSR / NTFR | 비목표 슬롯 성공 / 실패율 | 0% / 0% |
-| CR | 충돌률 | **0% (0/96)** |
-| OR | 주차영역 이탈률 | **0% (0/96)** |
-| TR | 시간초과율 | **2.083% (2/96)** |
-| APE | 성공 episode 평균 위치 오차 | **0.4480835m** |
-| AOE | 성공 episode 평균 방향 오차 | **1.0664776°** |
-| APT | 성공 episode 평균 주차 시간 | **27.0287238s** |
-| AIT | 전체 episode 평균 CVT 추론 시간 | **0.0670090s** |
+### 고정 주차 벤치마크
 
-epoch 22 `best.pt`와 TSR 우선 경로 생성기로 2026-07-21에 실행한 최종 고정 96회 결과입니다. 목표 슬롯 성공 94회, CVT 목표 검출 timeout 2회였고 collision과 주차영역 이탈은 모두 0회였습니다. CVT가 목표를 검출해 planner가 실행된 94회에서는 **94/94회 성공(조건부 경로 TSR 100%)**했으며 planner 실패, collision, outbound, 주행 timeout은 없었습니다. 이 조건부 수치와 달리 공식 end-to-end TSR은 전체 96회를 분모로 한 **94/96 = 97.92%**입니다.
+![한 목표 슬롯을 평가하는 6개 시작 자세](docs/assets/benchmark_six_start_poses.png)
 
-성공 주행의 최대 위치 오차는 `0.672m`, 최대 yaw 오차는 `3.767°`였습니다. 위치 오차는 횡·종 성분을 따로 판정하므로 유클리드 거리가 `0.6m`보다 클 수 있습니다. 원본 결과, 자세별 분석과 checksum은 [Model 5 epoch 22 TSR 우선 고정 96회 결과](docs/results/MODEL5_EPOCH22_TSR_PRIORITY_CORE96_20260721.md)에 보존했습니다. 이전 82.29% 기준선도 [개선 전 결과](docs/results/MODEL5_EPOCH22_CORE96_20260721.md)로 남겨 비교할 수 있습니다.
+16개 목표 주차칸을 각각 6개 시작 자세에서 평가해 총 96 episode를 실행했습니다.
 
-| 초기 자세 | 성공/전체 | TSR | 실패 원인 |
-|---|---:|---:|---|
-| `far_left` | 15/16 | 93.75% | CVT 목표 검출 실패 1 |
-| `middle_left` | 15/16 | 93.75% | CVT 목표 검출 실패 1 |
-| `near_left` | 16/16 | 100% | 없음 |
-| `near_right` | 16/16 | 100% | 없음 |
-| `middle_right` | 16/16 | 100% | 없음 |
-| `far_right` | 16/16 | 100% | 없음 |
+| 지표 | 결과 |
+|---|---:|
+| End-to-end TSR | **97.917% (94/96)** |
+| CVT가 목표를 검출해 planner가 실행된 경우 | **100% (94/94)** |
+| Collision / Outbound | **0 / 0** |
+| APE / AOE | **0.448m / 1.066°** |
+| 평균 주차 시간 APT | **27.029s** |
+| 평균 CVT 추론 시간 AIT | **0.067s** |
 
-실패는 episode 31(`lot0_back_05/far_left`)과 74(`lot2_front_03/middle_left`)의 `target_detection_failure` 두 건뿐이며, 둘 다 planner 호출 전에 종료됐습니다. 성공 episode의 실행시간 범위는 `23.05–34.35s`입니다.
+실패 2회는 경로 추종 실패나 충돌이 아니라 Model 5가 목표 주차칸을 찾지 못한 `target_detection_failure`였습니다. 이 96회 평가는 고정 차량 환경의 주차 성능이며, 움직이는 보행자 Q-learning 성능과는 분리해서 봐야 합니다. 원본 결과와 조건은 [Model 5 고정 96회 결과](docs/results/MODEL5_EPOCH22_TSR_PRIORITY_CORE96_20260721.md)에 있습니다.
 
-이 96회는 고정 프로토콜의 1회 최종 평가입니다. 같은 96개 과제를 4회 반복하는 384회 안정성 평가는 아직 추가로 필요합니다.
+### Q-learning 합성 환경 평가
 
-### TSR 우선 경로 생성 최적화
+| 지표 | 결과 |
+|---|---:|
+| 위험 상태 정지 재현율 | **99.91%** |
+| 안전 상태 `normal` 비율 | **92.60%** |
+| stop-gate 정확도 | **96.62%** |
+| 성공 / 충돌 / timeout | **62.8% / 6.0% / 31.2%** |
+| 방문한 상태 | 1,807 / 17,280 |
 
-- 실제 Town05 주차장 폴리곤을 planner에 전달하고 경계 위험 경로에만 center guard를 적용합니다. near 경로는 약 `0.80m` 중심 여유, far 경로는 물리 차체와 `0.35m` 추종 여유를 보존합니다.
-- far 경로는 물리 clearance topology, 제한적인 `0.10m` raster-shell recovery와 접근 방향별 고조향 안전 여유(`0.50m` right, `0.41m` left)를 사용합니다.
-- 고조향 대체 경로가 실제 주차장 폴리곤을 벗어나면 채택하지 않으며, gear-switch cost를 `12.0`으로 높여 40초 안에 끝나지 않는 multi-cusp 경로를 억제합니다.
-- terminal dock 순서, cusp 정지 허용치와 gear-change hold를 경로 형태에 맞게 조정했습니다.
-- 최종 성공 94회의 planner 시간은 평균 **4.304초**, 중앙값 **2.576초**, p95 **13.746초**, 최대 **23.591초**였습니다. 최대 30초 탐색 예산은 모든 장면에 쓰는 고정 지연이 아니라 어려운 far/경계 장면의 복구 상한입니다.
+이 결과는 보행자 전용 합성 학습 환경의 500 episode 평가입니다. 우회 액션이 없어 보행자가 계속 경로를 막으면 안전하게 멈춘 채 timeout이 될 수 있습니다. 실제 실행 화면과 영상은 CARLA 통합이 작동한다는 사례이고, 위 합성 수치를 CARLA 안전 성능으로 그대로 해석하면 안 됩니다.
 
-이전 고정 기준선 대비 목표 성공은 `79 → 94회`, TSR은 `82.292% → 97.917%(+15.625%p)`로 증가했고 collision은 `3 → 0회`, outbound는 `2 → 0회`, timeout은 `12 → 2회`로 감소했습니다. APE는 `0.455m → 0.448m`로 유지·개선됐고, AOE는 `1.006° → 1.066°`, APT는 `26.332s → 27.029s`로 변화 폭이 작았습니다.
+### 자동 테스트와 로그
 
-### 논문식 고정 시험
+- 2026-07-28 기준 현재 공개 구성의 추론·LiDAR·planner·Q-learning 테스트 **80개 통과**
+- `inference_log.csv`: Model 5 주차칸·차량 결과와 LiDAR 동기 통계
+- `autopark_control_log.csv`: 경로 오차, 조향·가감속, Q 상태·액션·값, 실제 stop gate
+- `dynamic_obstacle_log.csv`: 보행자 ID, 위치, 속도, 이동 방향
+- `parking_benchmark_episodes.csv`: 목표 자세, 최종 오차, 충돌, 완료 시간
 
-[E2E Parking Dataset v2](https://arxiv.org/html/2504.10812)와 [CAA-Policy](https://arxiv.org/html/2509.11090)의 폐루프 평가 구조를 다음과 같이 적용했습니다.
+## 실제 데모 영상
 
-- 고정 목표 슬롯 16개 × 고정 초기 자세 6개 = 날씨당 96개 에피소드
-- 최종 모델은 동일한 96개 과제를 4회 반복 = 384개 에피소드
-- 전진·후진 최대 속도 7.5km/h, 에피소드 제한 40초
-- 목표 슬롯 좌표계 기준 횡 오차 `≤0.6m`, 종 오차 `≤1.0m`, yaw 오차 `≤10°`
-- CARLA collision sensor, 차량 중심의 주차영역 이탈, 목표/비목표 슬롯과 timeout을 상호 배타적으로 기록
-- TSR, TFR, NTSR, NTFR, CR, OR, TR, APE, AOE, APT, AIT 자동 집계
+2026-07-28에 녹화한 원본 6개 영상은 Git 저장소 용량을 늘리지 않도록 [GitHub Release](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/tag/demo-2026-07-28)에 올렸습니다.
 
-96회 기본 시험:
+| 길이 | 영상에서 확인할 내용 | 링크 |
+|---:|---|---|
+| 00:48 | 일반 주차: Model 5 슬롯 선택부터 경로 추종과 완료까지 | [영상 보기 (91.56MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.15.05.01.mp4) |
+| 01:00 | 움직이는 보행자를 추가한 뒤 주차 | [영상 보기 (115.00MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.17.14.02.mp4) |
+| 01:05 | 날씨가 바뀔 때 Model 5 CVT 출력 확인 | [영상 보기 (125.15MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.19.25.04.mp4) |
+| 00:36 | 악천후와 움직이는 보행자가 함께 있는 주차 | [영상 보기 (72.41MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.22.05.06.mp4) |
+| 00:45 | 평행주차 | [영상 보기 (86.77MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.31.41.07.mp4) |
+| 00:30 | 전진 구간으로 시작하는 주차 | [영상 보기 (58.85MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.58.27.08.mp4) |
 
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
-  -StartCarla -WeatherSet core -Repeats 1
-```
+## 실행 방법
 
-최종 384회 시험:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
-  -StartCarla -WeatherSet core -Repeats 4
-```
-
-Same/Mild/Large 날씨 일반화 시험은 `-WeatherSet ood`로 실행합니다. 매 에피소드의 진행 상황과 결과가 터미널에 즉시 출력되고 원본 CSV가 `run-logs/caa_grid_cvt_benchmark_<timestamp>/`에 저장됩니다.
-
-```powershell
-python scripts\summarize_parking_benchmark.py `
-  run-logs\caa_grid_cvt_benchmark_<timestamp> --format markdown
-```
-
-이 저장소는 실제 배포 환경인 CARLA `0.9.15` `Town05`를 사용합니다. 참고 논문의 CARLA `0.9.11` `Town04/Town04-Opt`와 지표·반복 구조는 맞췄지만 맵과 simulator 버전이 다르므로 논문 leaderboard의 직접 재현 또는 순위 비교로 표기하지 않습니다. 고정 좌표, seed, 날씨 값과 판정 순서는 [CARLA 논문식 주차 벤치마크](docs/PARKING_BENCHMARK_KR.md)에 기록했습니다.
-
-### 학습 및 지연시간 참고값
-
-| 항목 | 결과 | 측정 범위 |
-|---|---:|---|
-| Model 5 best validation loss | **0.0434913214** | epoch 22, 2,160개 검증 샘플의 Stage 3 복합 손실 |
-| Model 5 epoch 18 live worker warm latency | median **91.7ms**, p95 **97.4ms**, mean **90.5ms** | RTX 5070 Ti 16GB, warm 32회, 전처리·forward·후처리 포함 |
-| 첫 요청 warm-up latency | 389.4ms | 같은 live 세션의 CUDA 초기화 포함 첫 요청 |
-
-`val_loss`는 mAP, IoU 또는 실제 주차 성공률이 아니라 학습에 사용한 가중 복합 손실입니다. 지연시간도 epoch 18 개발 세션의 공학 참고값이며 최종 체크포인트의 공식 AIT가 아닙니다.
-
-### 관련 CARLA 주차 연구와 참고 비교
-
-| 시스템 | 평가 조건 | TSR | CR | APE | AOE | APT | AIT |
-|---|---|---:|---:|---:|---:|---:|---:|
-| [E2E Parking Gen2B](https://arxiv.org/html/2504.10812) | CARLA 0.9.11, 384회, 7.5km/h | 85.156% | 2.865% | 0.237m | 0.335° | 22.08s | 0.079s |
-| [CAA-Policy](https://arxiv.org/html/2509.11090) | CARLA 0.9.11, Town04-Opt, 40초 | 87.5% | 3.5% | 미보고 | 미보고 | 미보고 | 미보고 |
-| [Dino-Diffusion DDP-seg](https://arxiv.org/html/2510.20335) | Town04, Same/Mild/Large | 100% | 0% | 0.28~0.30m | 0.87~1.02° | 21.24~21.47s | 0.11~0.12s |
-| 이 저장소 최종 Model 5 | CARLA 0.9.15, Town05, 고정 96회 | **97.92%** | **0%** | **0.448m** | **1.066°** | **27.03s** | **0.067s** |
-
-위 논문 수치는 원 논문의 보고값이며 서로도 실험 환경이 완전히 같지 않습니다. 이 저장소 수치는 96회 1반복 기준선이고, CARLA 버전·맵·주차장 배치·모델 입력이 다르므로 논문 수치와 직접적인 순위 비교로 해석하지 않습니다.
-
-## 체크포인트
-
-모든 `.pt` 파일은 GitHub 일반 파일 제한을 초과하므로 Git 추적에서 제외됩니다. 각 `best.pt`는 아래 형식으로 별도 배치해야 합니다.
-
-```text
-checkpoints/<모델 디렉터리>/best.pt
-```
-
-현재 Model 5 배포 기준:
-
-```text
-filename  best.pt
-bytes     758035353
-sha256    B05B83B66CBB268011A4E704FA2FA9E79BFA85D41A47FCCB14C87F06DCBEC33A
-epoch     22
-val_loss  0.04349132139339215
-backbone  efficientnet_v2_l
-```
-
-가중치는 Git LFS 또는 GitHub Release asset으로 별도 배포하십시오. 자세한 슬롯별 경로는 [checkpoints/README.md](checkpoints/README.md)를 참고하십시오.
-
-## 실행 환경
-
-검증 대상:
+### 환경
 
 - Windows 10/11
 - CARLA 0.9.15 WindowsNoEditor
-- CARLA 제어 프로세스: Python 3.7
-- CVT 워커: Python 3.11, PyTorch, torchvision, CUDA
-- CARLA world: `Town05`
-- Ego actor: `vehicle.tesla.model3`
+- CARLA 제어: Python 3.7
+- Model 5 worker: Python 3.11, PyTorch, torchvision, CUDA
+- 검증 맵: `Town05`
+- ego 차량: `vehicle.tesla.model3`
 
-CARLA와 Python 환경이 저장소 밖에 있다면 다음 환경 변수를 지정합니다.
+CARLA와 worker Python이 저장소 밖에 있으면 환경 변수를 지정합니다.
 
 ```powershell
 $env:CARLA_ROOT = 'D:\CARLA_0.9.15'
@@ -396,163 +248,104 @@ $env:CARLA_PYTHON_EXE = 'D:\CARLA_0.9.15\.python370\python.exe'
 $env:CVT_WORKER_PYTHON = 'D:\venvs\cvt311\Scripts\python.exe'
 ```
 
-환경 변수를 생략하면 저장소 루트의 `.python370\python.exe`, `.venv370\Scripts\python.exe`, `.venv-train311\Scripts\python.exe`를 순서대로 탐색합니다.
-
-## 의존성
-
-CARLA 제어 환경:
+의존성을 각 Python 환경에 설치합니다.
 
 ```powershell
 .\.python370\python.exe -m pip install -r requirements-carla370.txt
-```
-
-CVT 워커 환경은 CUDA 버전에 맞는 PyTorch와 torchvision을 먼저 설치한 뒤:
-
-```powershell
 .\.venv-train311\Scripts\python.exe -m pip install -r requirements-worker.txt
 ```
 
-## 실행
-
-CARLA 서버를 `Town05`로 먼저 실행한 뒤 권장 최신 모델을 시작합니다.
+CARLA 서버가 포트 2000에서 실행 중인 상태에서 다음 명령을 실행합니다.
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\start_latest.ps1
 ```
 
-Model 4로 시작하려면:
+`start_latest.ps1`와 `start_model5.ps1`는 모두 Model 5만 실행합니다. `start_latest.ps1 --no-load-world`처럼 뒤에 적은 추가 인자는 추론기로 그대로 전달됩니다.
 
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\start_model4.ps1
+### 체크포인트
+
+Model 5 가중치는 GitHub 일반 파일 크기 제한 때문에 저장소에 포함하지 않습니다. 아래 위치에 별도로 배치해야 합니다.
+
+```text
+checkpoints/caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt
 ```
 
-추가 추론 옵션은 실행기에 그대로 전달할 수 있습니다.
-
-```powershell
-.\start_latest.ps1 --no-load-world --hybrid-path-time-ms 30000
+```text
+bytes   758035353
+sha256  B05B83B66CBB268011A4E704FA2FA9E79BFA85D41A47FCCB14C87F06DCBEC33A
+epoch   22
 ```
 
-Q-learning 정지 게이트를 시작부터 선택하고, 별도 규칙 안전 실드 없이 Q-table의 결정만 확인하려면 다음과 같이 실행합니다.
+Q-table은 작기 때문에 저장소에 포함되어 있습니다.
 
-```powershell
-.\start_latest.ps1 `
-  --dynamic-policy-mode qlearning `
-  --no-dynamic-safety-shield
+```text
+checkpoints/dynamic_avoidance_qlearning_stop_gate/best.npz
 ```
 
-기본 Q 체크포인트는 `checkpoints/dynamic_avoidance_qlearning_stop_gate/best.npz`입니다. 실행 중 `Q` 키로 사용 가능한 `SAC → Q-learning → rule` 정책을 순환할 수 있습니다.
+자세한 배치 방법은 [checkpoints/README.md](checkpoints/README.md)를 참고하세요.
 
-## 고정 폐루프 벤치마크
+## 조작법
 
-논문식 16개 슬롯 × 6개 초기 자세는 별도 비대화형 실행기로 평가합니다. 로컬 경로를 자동 탐색하며, 기본 위치가 아닌 경우에만 환경 변수를 지정합니다.
+### 메인 추론 창
 
-```powershell
-$env:CARLA_ROOT = 'D:\CARLA_0.9.15'
-$env:CARLA_PYTHON_EXE = 'D:\CARLA_0.9.15\.python370\python.exe'
-$env:CVT_WORKER_PYTHON = 'D:\venvs\cvt311\Scripts\python.exe'
+| 입력 | 기능 |
+|---|---|
+| `R` | 차량 정지 후 Model 5 + LiDAR 동기 추론 |
+| BEV 초록 슬롯 클릭 | 해당 주차칸으로 자동주차 시작 |
+| `L` | Semantic LiDAR 켜기/끄기 |
+| `P` | 추론 snapshot 저장 |
+| `C` / `Shift+C` | 다음 / 이전 날씨 |
+| `W/S/A/D/Space` | 수동 제어, 자동주차 해제 |
+| `Esc` | 종료 |
 
-powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
-  --manifest-only
+### Top-down 창
+
+| 입력 | 생성 또는 삭제 |
+|---|---|
+| 우클릭 | 화면 가로 방향으로 ±2m 왕복하는 보행자 |
+| `Alt`+우클릭 | 정지 보행자 |
+| 휠 클릭 | 정지 보행자 |
+| `Shift`+우클릭 | 정지 차량 |
+| `Alt+Shift`+우클릭 | 콘 |
+| `Alt+Ctrl`+우클릭 | 화분 |
+| `Ctrl`+우클릭 | 가장 가까운 클릭 생성 객체 삭제 |
+
+## 저장소 구조
+
+```text
+scripts/
+  run_caa_grid_cvt_parking_inference.py   전체 라이브 추론과 CARLA 제어
+  caa_grid_cvt_parking_inference_worker.py Model 5 CUDA worker
+  live_cvt_hybrid_astar.py                CVT·LiDAR 융합과 경로 생성
+  carla_hybrid_path_follower.py           경로 추종과 최종 정렬
+  dynamic_obstacle_avoidance.py           보행자 추적과 Q 제어 결합
+  dynamic_avoidance_qlearning.py          상태 이산화와 Q-table
+  train_dynamic_avoidance_qlearning.py    Q-learning 학습·평가
+  parking_data_collector.py               4카메라 학습 데이터 수집
+tests/                                    추론·planner·Q-learning 테스트
+docs/                                     상세 설계와 평가 문서
+checkpoints/                              모델 설정과 Q-table
+start_latest.ps1                          권장 실행 진입점
 ```
 
-Model 5의 96개 `ClearNoon` 평가:
+각 실행의 CSV와 snapshot은 `run-logs/caa_grid_cvt_live_<timestamp>/`에 저장됩니다.
 
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\run_paper_benchmark.ps1 `
-  -StartCarla -WeatherSet core -Repeats 1
-```
+## 현재 한계
 
-`--weather-set ood`는 Dino-Diffusion 논문과 같은 `Same/Mild/Large` 날씨값에서 288개 에피소드를 실행합니다. 최종 체크포인트 안정성 확인은 `--repeats 4 --weather-set core`로 384개 에피소드를 실행합니다. GPU 메모리를 많이 사용하는 학습과 동시에 실행하지 마십시오.
+- Q-learning 행동은 `normal/stop`뿐이므로 보행자를 돌아서 우회하지 못합니다.
+- 보행자가 경로를 계속 막으면 차량도 정지 상태를 유지할 수 있습니다.
+- 보행자 예측은 일정 속도 모델이므로 급가속과 갑작스러운 방향 전환 의도를 예측하지 않습니다.
+- Q-table은 17,280개 상태 중 1,807개를 학습에서 방문했습니다. 미방문 상태와 sim-to-real 차이가 남아 있습니다.
+- Semantic LiDAR의 class와 actor ID는 CARLA 메타데이터이므로 실제 차량 적용에는 별도 3D 보행자 검출기가 필요합니다.
+- 별도 규칙 기반 safety shield가 없으므로 Q-learning의 오판이 제어에 직접 반영됩니다.
+- 이 저장소는 CARLA 연구·검증용이며 실제 차량의 안전 운용을 보장하지 않습니다.
 
-각 에피소드의 목표 슬롯, 초기 자세, seed, 충돌, timeout, 최종 오차와 시간은 `benchmark_episodes.csv`에 저장되고 `benchmark_summary.json`이 자동 생성됩니다.
+## 상세 문서
 
-## 조작
-
-Pygame 추론 창:
-
-- `R`: 차량을 정지시키고 CVT + LiDAR 동기 추론
-- BEV의 초록색 슬롯 클릭: 선택 슬롯 자동주차 시작
-- `1`~`5`: 모델 슬롯 변경
-- `Q`: SAC / Q-learning / TTC 규칙 정책 순환
-- `L`: semantic LiDAR 켜기/끄기
-- `P`: 스냅샷 저장
-- `C` / `Shift+C`: 다음/이전 날씨 프리셋
-- `W/S/A/D/Space`: 수동 조작 및 자동주차 해제
-- `Esc`: 종료
-
-Top-down 창 마우스 조작:
-
-- 우클릭: 화면 가로 방향으로 ±2m를 왕복하는 이동 보행자 생성
-- `Alt` + 우클릭: 정지 보행자 생성
-- 휠 클릭: 정지 보행자 생성
-- `Shift` + 우클릭: 정지 차량 생성
-- `Alt+Shift` + 우클릭: 콘 생성
-- `Alt+Ctrl` + 우클릭: 화분 생성
-- `Ctrl` + 우클릭: 가장 가까운 클릭 생성 객체 삭제
-
-## 기본 추종 속도
-
-| 구간 | 목표 속도 |
-|---|---:|
-| 전진 접근 | 7.5 km/h |
-| 후진 접근 | 5.0 km/h |
-| 종단 삽입 | 2.8 km/h 이하 |
-| 종단 yaw 정렬 | 2.2 km/h 이하 |
-
-최종 정지는 남은 경로, 위치 오차, yaw 오차와 속도 조건을 모두 만족할 때만 수행합니다.
-
-## 로그
-
-각 실행은 `run-logs/caa_grid_cvt_live_<timestamp>/`에 다음 결과를 저장합니다.
-
-- `args.json`
-- `inference_log.csv`
-- `autopark_control_log.csv`
-- `parking_benchmark_episodes.csv`
-- `dynamic_obstacle_log.csv`
-- `snapshots/*.png`
-- CVT 워커 stdout/stderr 로그
-
-추론 로그에는 현재 모델, 날씨, CVT 검출 수, LiDAR 프레임·객체/셀 수·분류별 점 수·차단 슬롯 수와 제어 상태가 기록됩니다. `parking_benchmark_episodes.csv`에는 선택한 목표 좌표, 최종 오차, 충돌, timeout, AIT와 planner 시간이 에피소드별로 기록됩니다.
-
-`autopark_control_log.csv`에는 `dynamic_q_state`, `dynamic_q_action`, `dynamic_q_value`, `dynamic_speed_scale`, safety-shield 상태가 추가로 기록됩니다. `dynamic_obstacle_log.csv`에는 LiDAR가 추정한 보행자 위치·속도·진행 방향과 semantic-tag 보정 결과가 저장됩니다.
-
-벤치마크 실행 결과를 다시 집계하려면:
-
-```powershell
-python scripts\summarize_parking_benchmark.py run-logs --format markdown
-```
-
-## 테스트
-
-추론·LiDAR·플래너 회귀 테스트는 CARLA API 경로가 설정된 Python 3.7 환경에서 실행합니다.
-
-```powershell
-$env:CARLA_ROOT = 'D:\CARLA_0.9.15'
-$env:CARLA_PYTHON_EXE = 'D:\CARLA_0.9.15\.python370\python.exe'
-
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `
-  "& '.\run_carla_python370.ps1' -PythonArgs @('-m','unittest','discover','-s','tests','-v')"
-```
-
-CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
-
-```powershell
-.\.venv-train311\Scripts\python.exe `
-  -m tests.test_cvt_three_class_schema
-```
-
-2026-07-28 기준 라이브·플래너·벤치마크 테스트 78개와 동적 추적·Q-learning·SAC 테스트 20개, 총 **98개**가 통과했습니다. Torch가 필요한 테스트는 Python 3.11 학습 환경에서 분리해 실행합니다.
-
-## 문서
-
-- [2026-07-28 최신 통합 추론기 사양](docs/LATEST_INFERENCE_SPEC_KR.md)
-- [Q-learning Stop Gate 구현·보상·학습 결과](docs/Q_LEARNING_STOP_GATE_KR.md)
-- [전체 추론·LiDAR·경로 생성·추종 구조](docs/CVT_HYBRID_ASTAR_ROLLING_BEV_AUTOPARK_ARCHITECTURE_KR.md)
-- [CVT 후처리 및 CARLA Ego 차량 통합 명세](docs/CVT_INFERENCE_POSTPROCESS_EGO_VEHICLE_SPEC_KR.md)
-- [CARLA 폐루프 주차 성능 평가·논문 지표·현재 결과](docs/PARKING_BENCHMARK_KR.md)
-- [Model 5 epoch 22 최종 고정 96회 결과와 원본 checksum](docs/results/MODEL5_EPOCH22_TSR_PRIORITY_CORE96_20260721.md)
-
-## 데이터와 보안
-
-Git 추적 대상에는 원본 학습 데이터셋, CARLA 바이너리, 전체 실행 로그, 가상환경과 대용량 신경망 가중치를 포함하지 않습니다. 재현 가능한 21KB tabular Q-learning 체크포인트만 예외적으로 포함합니다. `docs/assets/`와 `docs/cvt_inference_assets/`에는 README와 기술 문서 설명에 필요한 검수 이미지만 선별해 포함했습니다. 워커의 기본 `authkey`는 localhost 프로세스 간 연결 식별용이며 외부 서비스 비밀키가 아닙니다.
+- [최신 통합 추론기 사양](docs/LATEST_INFERENCE_SPEC_KR.md)
+- [Q-learning 상태·보상·학습·실시간 적용](docs/Q_LEARNING_STOP_GATE_KR.md)
+- [CVT·LiDAR·Hybrid A* 전체 구조](docs/CVT_HYBRID_ASTAR_ROLLING_BEV_AUTOPARK_ARCHITECTURE_KR.md)
+- [CVT 후처리와 ego 차량 제원](docs/CVT_INFERENCE_POSTPROCESS_EGO_VEHICLE_SPEC_KR.md)
+- [CARLA 주차 벤치마크 프로토콜](docs/PARKING_BENCHMARK_KR.md)
+- [Model 5 고정 96회 원본 결과](docs/results/MODEL5_EPOCH22_TSR_PRIORITY_CORE96_20260721.md)

@@ -48,6 +48,9 @@ from live_cvt_hybrid_astar import _with_opposite_lateral_guard  # noqa: E402
 from live_cvt_hybrid_astar import _wide_detour_planner_config  # noqa: E402
 from live_cvt_hybrid_astar import vehicle_config_from_live_specs  # noqa: E402
 from run_caa_grid_cvt_parking_inference import (  # noqa: E402
+    DEFAULT_MODEL5_CHECKPOINT,
+    DYNAMIC_POLICY_NAME,
+    MODEL5_LABEL,
     _topdown_spawn_action,
     make_lidar_object_surface,
     merge_current_lidar_into_path_prediction,
@@ -88,6 +91,17 @@ def weather(cloudiness=0.0, precipitation=0.0, wetness=0.0, sun_altitude_angle=7
         fog_distance=1000.0,
         wetness=float(wetness),
     )
+
+
+class FixedInferenceConfigurationTests(unittest.TestCase):
+    def test_live_inference_is_fixed_to_model5_and_qlearning(self):
+        self.assertEqual(MODEL5_LABEL, "5:v2l-fullweather-stage3")
+        self.assertEqual(DYNAMIC_POLICY_NAME, "qlearning")
+        self.assertTrue(
+            str(DEFAULT_MODEL5_CHECKPOINT).replace("\\", "/").endswith(
+                "caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt"
+            )
+        )
 
 
 class WeatherControlTests(unittest.TestCase):

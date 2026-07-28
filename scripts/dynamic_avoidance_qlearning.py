@@ -18,9 +18,9 @@ import numpy as np
 
 Q_TABLE_FORMAT = "dynamic_avoidance_tabular_q_stop_gate_v2"
 
-# Raw actions use the SAC-compatible contract.  The live controller converts
-# raw speed in [-1, 1] to a speed scale in [0, 1] and multiplies raw steering
-# by its bounded residual limit.
+# Raw actions use the live controller contract.  The first value maps raw
+# speed in [-1, 1] to a speed scale in [0, 1]; Q-learning keeps the second
+# steering value fixed at zero so it never changes the planned parking path.
 ACTION_NAMES = ("normal", "stop")
 ACTION_VALUES = np.asarray(
     [

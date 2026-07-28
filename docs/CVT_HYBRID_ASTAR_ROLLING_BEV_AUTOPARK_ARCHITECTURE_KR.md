@@ -1,13 +1,13 @@
 # CVT 추론 기반 Hybrid A* Rolling-BEV 자동주차 구조
 
-작성 기준일: 2026-07-13  
+작성 기준일: 2026-07-28
 대상 월드: CARLA `Town05`  
 대상 차량: `vehicle.tesla.model3`  
 실행기: `scripts/run_caa_grid_cvt_parking_inference.py`
 
 ## 1. 목적
 
-이 시스템은 CARLA 차량의 전·후·좌·우 카메라로 빈 주차 슬롯과 주변 차량을 인식하고, 사용자가 BEV 화면에서 선택한 슬롯까지 Hybrid A* 궤적을 생성한 뒤, 생성된 궤적을 현재 ego 기준 rolling-BEV 상대좌표로 추종해 자동주차한다.
+이 시스템은 CARLA 차량의 전·후·좌·우 카메라로 빈 주차 슬롯과 주변 차량을 인식하고, 사용자가 BEV 화면에서 선택한 슬롯까지 Hybrid A* 궤적을 생성한 뒤, 생성된 궤적을 현재 ego 기준 rolling-BEV 상대좌표로 추종해 자동주차한다. Semantic LiDAR 보행자 트랙은 2액션 Q-learning 정지 게이트에 입력된다.
 
 핵심 원칙은 다음과 같다.
 
@@ -17,6 +17,7 @@
 - CARLA 월드 경로 배열을 추종 기준으로 저장하지 않는다.
 - 매 20Hz tick에 `BEV₀` 궤적을 현재 ego BEV로 다시 투영한다.
 - 실제 차량 오차를 매 tick 보정하는 폐루프 추종을 사용한다.
+- 동적 장애물 제어는 Q-learning의 `normal/stop`만 사용하고 별도 규칙 기반 safety shield는 두지 않는다.
 
 ## 2. 전체 구조
 
@@ -41,8 +42,13 @@ flowchart TD
     N --> O[Pure Pursuit + 계획 조향 + yaw 보정]
     O --> P[Ackermann/CARLA steer 변환]
     N --> Q[곡률 기반 속도·기어 제어]
-    P --> R[VehicleControl]
-    Q --> R
+    A --> S[128채널 Semantic LiDAR]
+    S --> T[보행자 추적·TTC·상태 이산화]
+    T --> U[Q-table normal / stop]
+    P --> V[Q stop gate]
+    Q --> V
+    U --> V
+    V --> R[VehicleControl]
     R --> A
 ```
 
@@ -71,7 +77,7 @@ powershell.exe -ExecutionPolicy Bypass -File `
    - CVT 순전파
    - segmentation 및 polygon 후처리
 
-워커 기본 포트는 `127.0.0.1:47673`이다. Python 실행기의 코드 기본값은 model 4지만 공개 패키지의 `start_latest.ps1`과 `start_model5.ps1`은 model 5로 시작한다. UI의 `1/2/3/4/5` 키로 체크포인트를 즉시 전환할 수 있다. Model 5는 전체 날씨 통합 데이터로 학습한 `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt`이고, 현재 배포 기준 저장 epoch는 22, 검증 손실은 `0.0434913214`이다.
+워커 기본 포트는 `127.0.0.1:47673`이다. Python 실행기와 워커의 기본 체크포인트는 모두 Model 5로 고정하며 UI에서 다른 모델로 전환하지 않는다. Model 5는 전체 날씨 통합 데이터로 학습한 `caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt`이고, 현재 배포 기준 저장 epoch는 22, 검증 손실은 `0.0434913214`이다.
 
 ## 4. 사용자 입력 상태 흐름
 
@@ -122,18 +128,19 @@ Top-down OpenCV 창에서 마우스 오른쪽 버튼을 누르면 클릭 픽셀�
 
 | 입력 | 동작 |
 |---|---|
-| 우클릭 | 정지 보행자 |
+| 우클릭 | 화면 가로 방향 ±2m 왕복 보행자 |
+| `Alt` + 우클릭 | 정지 보행자 |
+| 휠 클릭 | 정지 보행자 |
 | `Shift` + 우클릭 | 정지 차량 |
-| `Alt` + 우클릭 | 박스 |
 | `Alt+Shift` + 우클릭 | 콘 |
 | `Alt+Ctrl` + 우클릭 | 화분 |
 | `Ctrl` + 우클릭 | 가장 가까운 클릭 생성 객체 삭제 |
 
-보행자에는 `controller.ai.walker`를 연결하지 않고, 생성 차량과 prop도 물리 시뮬레이션 및 목표 속도를 비활성화한다. 생성 객체는 top-down 화면의 actor 표식으로 확인할 수 있으며 추론기 종료 시 모두 제거된다. 클릭 위치가 다른 actor 또는 구조물과 충돌하면 위치를 옮겨 생성하지 않고 `spawn position is blocked`를 표시한다.
+이동 보행자는 `controller.ai.walker` 대신 `WalkerControl`을 사용하며 클릭 지점을 중심으로 짧은 선분 양 끝에서 방향을 반전한다. 정지 보행자는 속도를 0으로 유지한다. 생성 차량과 prop도 목표 속도를 비활성화한다. 생성 객체는 top-down 화면의 actor 표식으로 확인할 수 있으며 추론기 종료 시 모두 제거된다. 클릭 위치가 다른 actor 또는 구조물과 충돌하면 위치를 옮겨 생성하지 않고 `spawn position is blocked`를 표시한다.
 
 ### 4.6 추론 성능을 보존하는 표시 전용 색상 보정
 
-기존 수집·학습·추론 파이프라인은 CARLA BGRA 프레임을 역사적으로 RGB 순서의 배열에 저장하면서 변수와 API에서는 BGR로 취급해 왔다. 모델 4는 이 채널 관례로 생성된 학습 이미지와 동일한 live 전처리를 사용하므로 `preprocess_images_bgr()`의 입력 변환은 변경하지 않는다.
+기존 수집·학습·추론 파이프라인은 CARLA BGRA 프레임을 역사적으로 RGB 순서의 배열에 저장하면서 변수와 API에서는 BGR로 취급해 왔다. 현재 Model 5는 이 채널 관례로 생성된 학습 이미지와 동일한 live 전처리를 사용하므로 `preprocess_images_bgr()`의 입력 변환은 변경하지 않는다.
 
 사람이 보는 출력만 `camera_color_display.py`에서 분리해 보정한다.
 
@@ -147,7 +154,7 @@ Top-down OpenCV 창에서 마우스 오른쪽 버튼을 누르면 클릭 픽셀�
 
 `L` 키로 128채널 semantic ray-cast LiDAR를 켜거나 끈다. 켜진 상태에서 `R`을 누르면 CVT 카메라 프레임과 같은 CARLA frame 이상의 LiDAR 샘플을 기다린 뒤 ego 좌표계 `200×200`, `0.1m/pixel` BEV로 변환한다.
 
-LiDAR 점은 semantic tag와 actor ID를 함께 사용해 `static`, `vehicle`, `pedestrian`, `dynamic`으로 분류한다. Town 환경에 StaticMeshActor로 포함된 주차 차량은 환경 bounding box와 실제 LiDAR 반환점의 기하 교차로 차량 표시를 복구한다. ego 차체 내부 점, 바닥·도로·차선·하늘·물은 장애물 계층에서 제외한다.
+LiDAR 점은 semantic tag와 actor ID를 함께 사용해 `static`, `vehicle`, `pedestrian`, `dynamic`으로 분류한다. Town 환경의 차량 반환점과 정적·비차량 점유는 경로 계획 내부 계층에 남기되, 사용자 BEV에는 보행자만 자홍색으로 표시한다. ego 차체 내부 점, 바닥·도로·차선·하늘·물은 장애물 계층에서 제외한다.
 
 ## 5. CVT 출력
 
@@ -181,9 +188,9 @@ CVT 워커는 다음 정보를 반환한다.
 경로 계획 장애물은 두 계층을 합성한다.
 
 1. CVT `seg_mask[1]`과 명시적 차량 polygon
-2. 동기 semantic LiDAR의 보행자·정적·동적 객체
+2. 동기 semantic LiDAR의 내부 점유와 보행자 객체
 
-LiDAR 차량 반환점은 화면 분류와 통계에 사용하지만 경로 충돌 계층에는 중복 삽입하지 않는다. 차량 충돌의 단일 기준은 CVT segmentation과 polygon이다.
+BEV 화면에는 CVT 차량 polygon만 표시하고 LiDAR 차량 반환점은 그리지 않는다. LiDAR 차량 category는 내부 필터링·점유 합성과 통계에만 유지하며, Q-learning의 동적 트랙 입력에는 보행자만 전달한다.
 
 ### 6.1 ego self-mask 제거
 
@@ -562,7 +569,6 @@ hand_brake = true
 - `R` 재입력
 - `W`, `S`, `A`, `D`
 - `Space`
-- 모델 `1/2/3/4/5` 변경
 
 ## 18. 화면 표시
 
@@ -614,8 +620,8 @@ run-logs/caa_grid_cvt_live_<timestamp>/
 
 ## 21. 현재 한계
 
-1. CVT와 semantic LiDAR 융합 결과는 `R` 입력 시점의 동기 원샷 결과다.
-2. 추종 중 이동 장애물을 다시 추론하거나 스캔해 온라인 재계획하지 않는다.
+1. CVT 슬롯·차량 추론과 경로 계획용 LiDAR 융합은 `R` 입력 시점의 동기 원샷 결과다.
+2. 추종 중 semantic LiDAR 보행자 트랙과 Q 액션은 프레임마다 갱신하지만, Q-learning은 우회 경로를 만들거나 온라인 재계획하지 않는다.
 3. CARLA pose는 월드 경로 생성에는 사용하지 않지만 `BEV₀`와 현재 ego BEV 사이의 상대 이동량 계산에는 사용한다.
 4. 실제 차량에서 동일 구조를 사용하려면 CARLA pose 대신 wheel odometry, IMU, visual odometry 또는 localization 결과가 필요하다.
 5. 슬롯 크기 적합성은 강제하지 않으므로 `vehicle_inside_selected_slot=false`인 경로가 생성될 수 있다.
@@ -638,10 +644,12 @@ run-logs/caa_grid_cvt_live_<timestamp>/
 - semantic LiDAR static/vehicle/pedestrian/dynamic 분류와 actor ID 보정
 - LiDAR 비차량 장애물 합성 및 슬롯 점유 재판정
 - LiDAR 물리 여유 복구 경로
-- Top-down modifier별 보행자·차량·박스·콘·화분 생성과 삭제
+- Top-down 이동·정지 보행자, 차량·콘·화분 생성과 삭제
+- 17,280-state Q-learning `normal/stop` 선택과 full-brake stop gate
+- TTC·근접거리 지표가 Q 결정을 직접 덮어쓰지 않는지 검증
 - 전진·후진 명령
 - BEV₀ 평행이동 재투영
 - BEV₀ 회전·이동 동시 재투영
 - 최종 자동 정지
 
-2026-07-21 기준 CVT 카메라 저장, semantic LiDAR 계층, Hybrid A*, 라이브 자동주차 및 추종 관련 회귀 테스트 65개가 통과했다. 별도의 3클래스 CPU smoke test에서도 forward/backward와 구형 2클래스 체크포인트 전환이 통과했다. rolling-BEV bicycle 폐루프 시뮬레이션에서는 약 9.25초에 자동주차가 완료됐고, 최고 후진 속도 4.81km/h, 최종 위치 오차 약 0.14m를 확인했다.
+2026-07-28 기준 Model 5·Q-learning 단일 추론의 라이브·플래너·벤치마크 테스트 79개와 동적 추적·Q-learning 테스트 18개, 총 97개가 통과했다.
