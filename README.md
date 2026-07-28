@@ -23,6 +23,19 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 
 위 이미지는 저장된 실제 라이브 추론 snapshot입니다. 상단은 동기화된 전·후·좌·우 RGB 입력이고, 하단은 ego 중심 Prediction BEV입니다. 초록 폴리곤은 빈 주차 슬롯, 빨강은 차량, 주황 점은 semantic LiDAR가 확인한 차량 표면입니다.
 
+## 실제 추론 데모 영상
+
+2026-07-28에 녹화한 CARLA 라이브 추론 영상 6개를 [데모 영상 Release](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/tag/demo-2026-07-28)에 공개했습니다. 저장소를 복제할 때 대용량 영상까지 내려받지 않도록 영상 원본은 Git 커밋이 아닌 Release 자산으로 제공합니다.
+
+| 녹화 시각 | 길이 | 원본 영상 |
+|---|---:|---|
+| 13:15:05 | 00:48 | [MP4 (91.56MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.15.05.01.mp4) |
+| 13:17:14 | 01:00 | [MP4 (115.00MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.17.14.02.mp4) |
+| 13:19:25 | 01:05 | [MP4 (125.15MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.19.25.04.mp4) |
+| 13:22:05 | 00:36 | [MP4 (72.41MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.22.05.06.mp4) |
+| 13:31:41 | 00:45 | [MP4 (86.77MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.31.41.07.mp4) |
+| 13:58:27 | 00:30 | [MP4 (58.85MB)](https://github.com/kang-jun-mo12/Carla-cvt-hybrid-autopark/releases/download/demo-2026-07-28/Desktop.2026.07.28.-.13.58.27.08.mp4) |
+
 ## 주요 기능
 
 - 4카메라 CAA-grid CVT 주차 슬롯·차량 인식
