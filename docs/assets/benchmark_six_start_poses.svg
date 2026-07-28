@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1000" viewBox="0 0 1200 1000">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#111827"/>
+      <stop offset="1" stop-color="#0b1220"/>
+    </linearGradient>
+    <linearGradient id="road" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#323a46"/>
+      <stop offset="0.5" stop-color="#3c4654"/>
+      <stop offset="1" stop-color="#323a46"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000" flood-opacity="0.35"/>
+    </filter>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 Z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrowYellow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 Z" fill="#fbbf24"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", "Malgun Gothic", sans-serif; }
+      .label { fill: #e5e7eb; font-size: 21px; font-weight: 650; }
+      .small { fill: #aeb9c8; font-size: 17px; }
+      .metric { fill: #93c5fd; font-size: 17px; font-weight: 600; }
+      .pose { fill: #f8fafc; font-size: 18px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="1000" fill="url(#bg)"/>
+  <text x="64" y="58" fill="#f8fafc" font-size="30" font-weight="750">CARLA 고정 수집 환경 — 한 주차 지점의 6개 시작 자세</text>
+  <text x="64" y="91" class="small">실제 평가 프로토콜 좌표를 동일 축척으로 겹쳐 표시 · 차량은 매 에피소드마다 한 위치에서만 시작</text>
+
+  <g transform="translate(0 80)">
+  <!-- parking apron and driving aisle -->
+  <rect x="120" y="125" width="355" height="700" rx="8" fill="#252d38" stroke="#526173" stroke-width="2"/>
+  <rect x="475" y="40" width="430" height="785" fill="url(#road)" stroke="#64748b" stroke-width="2"/>
+  <text x="500" y="158" fill="#cbd5e1" font-size="18" letter-spacing="2">DRIVING AISLE</text>
+  <line x1="690" y1="175" x2="690" y2="795" stroke="#e2e8f0" stroke-width="3" stroke-dasharray="18 18" opacity="0.55"/>
+
+  <!-- parking bay outlines -->
+  <g stroke="#b5c0ce" stroke-width="2" fill="none" opacity="0.75">
+    <rect x="155" y="160" width="285" height="105"/>
+    <rect x="155" y="265" width="285" height="105"/>
+    <rect x="155" y="370" width="285" height="160" stroke="#fbbf24" stroke-width="4"/>
+    <rect x="155" y="530" width="285" height="105"/>
+    <rect x="155" y="635" width="285" height="105"/>
+  </g>
+  <g fill="#394453" stroke="#64748b" stroke-width="2" opacity="0.9">
+    <rect x="191" y="181" width="213" height="63" rx="15"/>
+    <rect x="191" y="286" width="213" height="63" rx="15"/>
+    <rect x="191" y="551" width="213" height="63" rx="15"/>
+    <rect x="191" y="656" width="213" height="63" rx="15"/>
+  </g>
+
+  <!-- target pose -->
+  <g filter="url(#shadow)">
+    <rect x="184" y="414" width="227" height="72" rx="17" fill="#fbbf24" stroke="#fde68a" stroke-width="3"/>
+    <rect x="222" y="424" width="92" height="52" rx="9" fill="#92400e" opacity="0.48"/>
+    <circle cx="218" cy="491" r="9" fill="#111827"/>
+    <circle cx="377" cy="491" r="9" fill="#111827"/>
+    <circle cx="218" cy="409" r="9" fill="#111827"/>
+    <circle cx="377" cy="409" r="9" fill="#111827"/>
+    <path d="M337 450 L385 450" stroke="#fff7d6" stroke-width="5" marker-end="url(#arrowYellow)"/>
+  </g>
+  <text x="185" y="403" fill="#fde68a" font-size="19" font-weight="750">TARGET SLOT</text>
+  <text x="169" y="513" fill="#fde68a" font-size="17">(9.92, −32.86), yaw ≈ 0°</text>
+
+  <!-- six initial vehicles, same x=14.42m. 45 px per metre -->
+  <g filter="url(#shadow)">
+    <!-- far_right: y offset +7.5, heading toward target -->
+    <g transform="translate(690 112)">
+      <rect x="-32" y="-53" width="64" height="106" rx="15" fill="#2563eb" stroke="#bfdbfe" stroke-width="3"/>
+      <rect x="-23" y="-20" width="46" height="40" rx="8" fill="#93c5fd" opacity="0.75"/>
+      <path d="M0 5 L0 38" stroke="#eff6ff" stroke-width="5" marker-end="url(#arrowBlue)"/>
+    </g>
+    <!-- middle_right -->
+    <g transform="translate(690 225)">
+      <rect x="-32" y="-53" width="64" height="106" rx="15" fill="#2563eb" stroke="#bfdbfe" stroke-width="3"/>
+      <rect x="-23" y="-20" width="46" height="40" rx="8" fill="#93c5fd" opacity="0.75"/>
+      <path d="M0 5 L0 38" stroke="#eff6ff" stroke-width="5" marker-end="url(#arrowBlue)"/>
+    </g>
+    <!-- near_right -->
+    <g transform="translate(690 337)">
+      <rect x="-32" y="-53" width="64" height="106" rx="15" fill="#2563eb" stroke="#bfdbfe" stroke-width="3"/>
+      <rect x="-23" y="-20" width="46" height="40" rx="8" fill="#93c5fd" opacity="0.75"/>
+      <path d="M0 5 L0 38" stroke="#eff6ff" stroke-width="5" marker-end="url(#arrowBlue)"/>
+    </g>
+    <!-- near_left -->
+    <g transform="translate(690 563)">
+      <rect x="-32" y="-53" width="64" height="106" rx="15" fill="#0891b2" stroke="#cffafe" stroke-width="3"/>
+      <rect x="-23" y="-20" width="46" height="40" rx="8" fill="#67e8f9" opacity="0.72"/>
+      <path d="M0 -5 L0 -38" stroke="#ecfeff" stroke-width="5" marker-end="url(#arrowBlue)"/>
+    </g>
+    <!-- middle_left -->
+    <g transform="translate(690 675)">
+      <rect x="-32" y="-53" width="64" height="106" rx="15" fill="#0891b2" stroke="#cffafe" stroke-width="3"/>
+      <rect x="-23" y="-20" width="46" height="40" rx="8" fill="#67e8f9" opacity="0.72"/>
+      <path d="M0 -5 L0 -38" stroke="#ecfeff" stroke-width="5" marker-end="url(#arrowBlue)"/>
+    </g>
+    <!-- far_left -->
+    <g transform="translate(690 788)">
+      <rect x="-32" y="-53" width="64" height="106" rx="15" fill="#0891b2" stroke="#cffafe" stroke-width="3"/>
+      <rect x="-23" y="-20" width="46" height="40" rx="8" fill="#67e8f9" opacity="0.72"/>
+      <path d="M0 -5 L0 -38" stroke="#ecfeff" stroke-width="5" marker-end="url(#arrowBlue)"/>
+    </g>
+  </g>
+
+  <!-- labels -->
+  <g text-anchor="start">
+    <text x="752" y="106" class="pose">6  far_right</text><text x="752" y="129" class="metric">+7.5 m · yaw −90°</text>
+    <text x="752" y="219" class="pose">5  middle_right</text><text x="752" y="242" class="metric">+5.0 m · yaw −90°</text>
+    <text x="752" y="331" class="pose">4  near_right</text><text x="752" y="354" class="metric">+2.5 m · yaw −90°</text>
+    <text x="752" y="557" class="pose">3  near_left</text><text x="752" y="580" class="metric">−2.5 m · yaw +90°</text>
+    <text x="752" y="669" class="pose">2  middle_left</text><text x="752" y="692" class="metric">−5.0 m · yaw +90°</text>
+    <text x="752" y="782" class="pose">1  far_left</text><text x="752" y="805" class="metric">−7.5 m · yaw +90°</text>
+  </g>
+
+  <!-- lane offset dimension -->
+  <line x1="298" y1="855" x2="690" y2="855" stroke="#fbbf24" stroke-width="2" stroke-dasharray="8 7"/>
+  <line x1="298" y1="839" x2="298" y2="871" stroke="#fbbf24" stroke-width="3"/>
+  <line x1="690" y1="839" x2="690" y2="871" stroke="#fbbf24" stroke-width="3"/>
+  <rect x="438" y="833" width="112" height="42" rx="18" fill="#111827" stroke="#fbbf24"/>
+  <text x="494" y="860" text-anchor="middle" fill="#fde68a" font-size="18" font-weight="700">4.5 m</text>
+
+  <!-- explanatory card -->
+  <rect x="930" y="125" width="220" height="700" rx="14" fill="#182231" stroke="#334155" stroke-width="2"/>
+  <text x="958" y="171" class="label">평가 방식</text>
+  <text x="958" y="210" class="small">
+    <tspan x="958" dy="0">한 목표 슬롯마다</tspan>
+    <tspan x="958" dy="27">차량 한 대를 6개의</tspan>
+    <tspan x="958" dy="27">시작 자세에 차례로</tspan>
+    <tspan x="958" dy="27">스폰해 각각 평가합니다.</tspan>
+  </text>
+  <line x1="958" y1="340" x2="1122" y2="340" stroke="#334155" stroke-width="2"/>
+  <text x="958" y="382" class="label">간격</text>
+  <text x="958" y="420" class="small">
+    <tspan x="958" dy="0">세로 오프셋:</tspan>
+    <tspan x="958" dy="27" fill="#93c5fd">±2.5 / ±5.0 / ±7.5m</tspan>
+    <tspan x="958" dy="44">주행 차선 오프셋:</tspan>
+    <tspan x="958" dy="27" fill="#fde68a">4.5m</tspan>
+  </text>
+  <line x1="958" y1="555" x2="1122" y2="555" stroke="#334155" stroke-width="2"/>
+  <text x="958" y="597" class="label">방향</text>
+  <text x="958" y="635" class="small">
+    <tspan x="958" dy="0">위쪽 3대는 아래로,</tspan>
+    <tspan x="958" dy="27">아래쪽 3대는 위로</tspan>
+    <tspan x="958" dy="27">목표 슬롯을 바라봅니다.</tspan>
+  </text>
+  <text x="958" y="760" fill="#7dd3fc" font-size="16">예시: lot0_front_04</text>
+  <text x="958" y="786" fill="#94a3b8" font-size="15">ClearNoon · seed 42</text>
+  </g>
+</svg>

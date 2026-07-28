@@ -505,6 +505,12 @@ class PlannerConfig:
     terminal_first_candidate_fraction: float = 0.38
     terminal_candidate_min_time_s: float = 0.60
     terminal_prefer_shortest_first: bool = False
+    # Feasibility-first profiles normally return the first reachable staging
+    # pose.  For a multi-cusp first result, however, the remaining staging
+    # budget can often discover a much faster one-switch parking topology.
+    # Keep the first route as a guaranteed fallback while comparing those
+    # remaining terminal corridors.
+    terminal_continue_after_gear_switches: int = 0
 
     @property
     def yaw_resolution(self) -> float:
@@ -1438,6 +1444,7 @@ class HybridAStarPlanner:
         best_partial = np.empty((0, 5), dtype=np.float64)
         failure_messages = []
         candidate_attempts = []
+        successful_candidates = []
         original_plan_time_s = max(0.05, float(self.config.max_time_s))
         total_multiplier = max(
             1.0,
@@ -1554,7 +1561,7 @@ class HybridAStarPlanner:
                 "approach_planner_message": str(approach_result.message),
                 "relaxed_analytic_connector": "relaxed Reeds-Shepp" in str(approach_result.message),
             }
-            return PlanResult(
+            candidate_result = PlanResult(
                 True,
                 "Hybrid A* alignment plus constrained straight reverse docking ({})".format(
                     approach_result.message
@@ -1566,6 +1573,72 @@ class HybridAStarPlanner:
                 min_clearance_m=float(min_clearance),
                 terminal_dock=terminal_info,
             )
+            quality = path_quality_metrics(states, self.vehicle)
+            continue_threshold = max(
+                0,
+                int(self.config.terminal_continue_after_gear_switches),
+            )
+            should_compare_remaining = bool(
+                continue_threshold > 0
+                and int(quality["gear_switches"]) >= continue_threshold
+                and candidate_index + 1 < len(feasible)
+                and staging_deadline - time.perf_counter() > 0.05
+            )
+            if not should_compare_remaining and not successful_candidates:
+                candidate_result.terminal_dock[
+                    "candidate_attempts"
+                ] = list(candidate_attempts)
+                candidate_result.terminal_dock[
+                    "selection_reason"
+                ] = "first executable terminal topology"
+                return candidate_result
+            successful_candidates.append(
+                (
+                    (
+                        int(quality["gear_switches"]),
+                        float(quality["path_length_m"]),
+                        float(quality["steering_total_variation_deg"]),
+                    ),
+                    candidate_result,
+                )
+            )
+            if not should_compare_remaining:
+                _, selected_result = min(
+                    successful_candidates,
+                    key=lambda item: item[0],
+                )
+                selected_result.terminal_dock[
+                    "candidate_attempts"
+                ] = list(candidate_attempts)
+                selected_result.terminal_dock[
+                    "selection_reason"
+                ] = "lowest-gear executable terminal topology"
+                selected_result.terminal_dock[
+                    "compared_successful_candidate_count"
+                ] = len(successful_candidates)
+                selected_result.elapsed_s = float(
+                    time.perf_counter() - started
+                )
+                return selected_result
+
+        if successful_candidates:
+            _, selected_result = min(
+                successful_candidates,
+                key=lambda item: item[0],
+            )
+            selected_result.terminal_dock[
+                "candidate_attempts"
+            ] = list(candidate_attempts)
+            selected_result.terminal_dock[
+                "selection_reason"
+            ] = "lowest-gear executable terminal topology"
+            selected_result.terminal_dock[
+                "compared_successful_candidate_count"
+            ] = len(successful_candidates)
+            selected_result.elapsed_s = float(
+                time.perf_counter() - started
+            )
+            return selected_result
 
         reason = "no collision-free terminal reverse corridor" if not feasible else "no reachable terminal staging pose"
         if failure_messages:

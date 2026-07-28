@@ -5,6 +5,9 @@ param(
     [string] $WeatherSet = "core",
     [ValidateRange(1, 100)]
     [int] $Repeats = 1,
+    [ValidateSet("seeded", "collection-fixed")]
+    [string] $SceneMode = "seeded",
+    [string] $TestSlotIds = "",
     [string] $EpisodeIds = "",
     [ValidateRange(100, 300000)]
     [double] $HybridPathTimeMs = 30000,
@@ -99,11 +102,15 @@ $arguments = @(
     "--windows-worker-python", $WorkerPython,
     "--weather-set", $WeatherSet,
     "--repeats", [string]$Repeats,
+    "--scene-mode", $SceneMode,
     "--hybrid-path-time-ms",
     $HybridPathTimeMs.ToString(
         [System.Globalization.CultureInfo]::InvariantCulture
     )
 )
+if ($TestSlotIds) {
+    $arguments += @("--test-slot-ids", $TestSlotIds)
+}
 if ($EpisodeIds) {
     $arguments += @("--episode-ids", $EpisodeIds)
 }
@@ -111,18 +118,26 @@ if ($ExtraArgs) {
     $arguments += $ExtraArgs
 }
 
+$slotCount = if ($TestSlotIds) {
+    @($TestSlotIds -split "," | Where-Object { $_.Trim() }).Count
+}
+elseif ($SceneMode -eq "collection-fixed") {
+    31
+}
+else {
+    16
+}
+$weatherCount = if ($WeatherSet -eq "core") { 1 } else { 3 }
 $taskCount = if ($EpisodeIds) {
     @($EpisodeIds -split "," | Where-Object { $_.Trim() }).Count
 }
-elseif ($WeatherSet -eq "core") {
-    96 * $Repeats
-}
 else {
-    288 * $Repeats
+    $slotCount * 6 * $weatherCount * $Repeats
 }
 Write-Host "Paper-style CARLA parking benchmark"
 Write-Host "  checkpoint : $Checkpoint"
-Write-Host "  protocol   : 16 slots x 6 poses x $Repeats repeat(s)"
+Write-Host "  protocol   : $slotCount slots x 6 poses x $Repeats repeat(s)"
+Write-Host "  scene      : $SceneMode"
 Write-Host "  weather    : $WeatherSet"
 Write-Host "  tasks      : $taskCount"
 Write-Host ""

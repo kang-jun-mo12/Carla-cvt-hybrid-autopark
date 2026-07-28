@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Summarize paper-protocol CARLA parking episode CSV files."""
+"""Summarize CARLA parking benchmark episode CSV files."""
 
 from __future__ import print_function
 
 import argparse
+import csv
 import json
 import os
-import sys
+from collections import defaultdict
 
-from parking_benchmark_metrics import (
-    format_markdown_summary,
-    read_episode_csv,
-    summarize_rows,
-)
+from parking_benchmark import summarize_rows
 
-CSV_FILENAMES = (
-    "parking_benchmark_episodes.csv",
-    "benchmark_episodes.csv",
-)
+
+DEFAULT_FILENAME = "parking_benchmark_episodes.csv"
 
 
 def parse_args():
@@ -25,84 +20,160 @@ def parse_args():
     parser.add_argument(
         "paths",
         nargs="+",
-        help="Episode CSV files or run directories containing benchmark CSV files.",
+        help="Episode CSV file or a directory containing episode CSV files.",
     )
     parser.add_argument(
         "--format",
         choices=("text", "markdown", "json"),
         default="text",
     )
+    parser.add_argument(
+        "--by",
+        choices=("none", "weather", "model"),
+        default="none",
+        help="Also show per-weather or per-model summaries.",
+    )
     return parser.parse_args()
 
 
-def resolve_csv_paths(values):
-    output = []
-    for value in values:
+def discover_csv_files(paths):
+    found = []
+    for value in paths:
         path = os.path.abspath(value)
-        if os.path.isdir(path):
-            for root, _, names in os.walk(path):
-                for filename in CSV_FILENAMES:
-                    if filename in names:
-                        candidate = os.path.join(root, filename)
-                        if candidate not in output:
-                            output.append(candidate)
+        if os.path.isfile(path):
+            found.append(path)
             continue
-        if not os.path.isfile(path):
+        if not os.path.isdir(path):
             raise FileNotFoundError(path)
-        if path not in output:
-            output.append(path)
-    if not output:
-        raise FileNotFoundError(
-            "no {} found".format(" or ".join(CSV_FILENAMES))
+        direct = os.path.join(path, DEFAULT_FILENAME)
+        if os.path.isfile(direct):
+            found.append(direct)
+        for root, _, names in os.walk(path):
+            if DEFAULT_FILENAME in names:
+                candidate = os.path.join(root, DEFAULT_FILENAME)
+                if candidate not in found:
+                    found.append(candidate)
+    return sorted(found)
+
+
+def read_rows(paths):
+    rows = []
+    for path in paths:
+        with open(path, "r", newline="") as handle:
+            for row in csv.DictReader(handle):
+                item = dict(row)
+                item["_source_csv"] = path
+                rows.append(item)
+    return rows
+
+
+def percent(value):
+    return "N/A" if value is None else "{:.2f}%".format(100.0 * float(value))
+
+
+def number(value, suffix=""):
+    return "N/A" if value is None else "{:.3f}{}".format(float(value), suffix)
+
+
+def summary_values(summary):
+    return [
+        str(summary["episodes_eligible"]),
+        percent(summary["tsr"]),
+        percent(summary["tfr"]),
+        percent(summary["cr"]),
+        percent(summary["tr"]),
+        number(summary["ape_m"], " m"),
+        number(summary["aoe_deg"], " deg"),
+        number(summary["apt_s"], " s"),
+        number(summary["ait_s"], " s"),
+    ]
+
+
+def markdown_table(groups):
+    headings = [
+        "Group",
+        "N",
+        "TSR",
+        "TFR",
+        "CR",
+        "TR",
+        "APE",
+        "AOE",
+        "APT",
+        "AIT",
+    ]
+    lines = [
+        "| " + " | ".join(headings) + " |",
+        "|" + "|".join(["---"] + ["---:"] * (len(headings) - 1)) + "|",
+    ]
+    for name, summary in groups:
+        lines.append(
+            "| {} | {} |".format(
+                name,
+                " | ".join(summary_values(summary)),
+            )
         )
-    return output
+    return "\n".join(lines)
+
+
+def text_table(groups):
+    lines = []
+    for name, summary in groups:
+        values = summary_values(summary)
+        lines.append(
+            (
+                "{}: N={} TSR={} TFR={} CR={} TR={} "
+                "APE={} AOE={} APT={} AIT={}"
+            ).format(name, *values)
+        )
+    return "\n".join(lines)
 
 
 def main():
     args = parse_args()
-    rows = []
-    paths = resolve_csv_paths(args.paths)
-    for path in paths:
-        rows.extend(read_episode_csv(path))
-    summary = summarize_rows(rows)
+    files = discover_csv_files(args.paths)
+    if not files:
+        raise SystemExit("no {} files found".format(DEFAULT_FILENAME))
+    rows = read_rows(files)
+    groups = [("all", summarize_rows(rows))]
+    if args.by != "none":
+        grouped = defaultdict(list)
+        for row in rows:
+            grouped[str(row.get(args.by, ""))].append(row)
+        groups.extend(
+            (name or "(empty)", summarize_rows(items))
+            for name, items in sorted(grouped.items())
+        )
+
     if args.format == "json":
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "source_files": files,
+                    "groups": {
+                        name: summary
+                        for name, summary in groups
+                    },
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
     elif args.format == "markdown":
-        print(format_markdown_summary(summary))
+        print(markdown_table(groups))
     else:
-        print("files={}".format(len(paths)))
-        print("episodes={}".format(summary["episodes"]))
-        for name in (
-            "TSR_percent",
-            "TFR_percent",
-            "NTSR_percent",
-            "NTFR_percent",
-            "CR_percent",
-            "OR_percent",
-            "TR_percent",
-            "APE_m",
-            "AOE_deg",
-            "APT_s",
-            "AIT_s",
-        ):
-            print("{}={}".format(name, summary.get(name)))
-    modes = sorted(
-        set(str(row.get("evaluation_mode", "")) for row in rows)
-    )
+        print(text_table(groups))
+
+    modes = groups[0][1].get("evaluation_modes") or []
     if any(mode != "fixed_protocol" for mode in modes):
         print(
-            (
-                "\nWARNING: evaluation_mode={} includes interactive or "
-                "non-fixed episodes; do not present it as a formal "
-                "leaderboard result."
-            ).format(",".join(modes))
+            "\nWARNING: evaluation_mode={} includes interactive or non-fixed "
+            "episodes; do not present this summary as a formal leaderboard result.".format(
+                ",".join(modes)
+            )
         )
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        print("[benchmark-summary-error] {}".format(exc), file=sys.stderr)
-        raise
+    raise SystemExit(main())
