@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run the E2E-Parking paper protocol on the CVT + Hybrid A* system.
+"""Run paper-style parking protocols on the CVT + Hybrid A* system.
 
 Core protocol:
 
@@ -13,6 +13,11 @@ Core protocol:
 The default map remains this project's deployment environment, CARLA 0.9.15
 Town05. This makes the metric definitions and task layout paper-compatible,
 but it is not a direct leaderboard comparison with CARLA 0.9.11 Town04-Opt.
+
+``collection-fixed`` scene mode reproduces the fixed Town05 scene used to
+collect the final CVT dataset: CARLA's baked-in parked vehicles remain enabled
+and the collector's deterministic 12 parked actors are spawned once.  Only the
+weather and ego/target poses change; no seeded scene randomization is used.
 """
 
 from __future__ import print_function
@@ -40,6 +45,7 @@ from lidar_static_bev import (
 from live_cvt_hybrid_astar import (
     obstacle_mask_from_prediction,
     plan_live_cvt_prediction,
+    recovery_candidate_rank,
     vehicle_config_from_live_specs,
 )
 from parking_benchmark_metrics import (
@@ -67,6 +73,17 @@ INITIAL_POSES = (
     ("middle_right", 5.0),
     ("far_right", 7.5),
 )
+REVERSE_RANDOM_POSE_COUNT = 6
+REVERSE_RANDOM_MIN_CENTER_SEPARATION_M = 0.10
+REVERSE_RANDOM_MAX_SLOT_OVERHANG_AREA_M2 = 0.35
+REVERSE_RANDOM_BEARING_BINS_DEG = (
+    (-30.0, -20.0),
+    (-20.0, -10.0),
+    (-10.0, -3.0),
+    (3.0, 10.0),
+    (10.0, 20.0),
+    (20.0, 30.0),
+)
 DEFAULT_TEST_SLOT_IDS = (
     "lot0_front_03",
     "lot0_front_05",
@@ -84,6 +101,42 @@ DEFAULT_TEST_SLOT_IDS = (
     "lot2_front_05",
     "lot2_back_03",
     "lot2_back_05",
+)
+COLLECTION_FIXED_FREE_SLOT_IDS = (
+    # The 31 free slots recorded in the final 2026-07-19 collection scene.
+    # The other 29 of the 60 Town05 slots were occupied by 12 deterministic
+    # spawned actors and 17 baked-in static vehicle objects.
+    "lot0_front_04",
+    "lot0_back_08",
+    "lot0_back_09",
+    "lot1_front_02",
+    "lot1_front_03",
+    "lot1_front_05",
+    "lot1_front_06",
+    "lot1_front_08",
+    "lot1_front_09",
+    "lot1_back_00",
+    "lot1_back_01",
+    "lot1_back_02",
+    "lot1_back_03",
+    "lot1_back_05",
+    "lot1_back_06",
+    "lot1_back_07",
+    "lot1_back_08",
+    "lot2_front_00",
+    "lot2_front_01",
+    "lot2_front_02",
+    "lot2_front_06",
+    "lot2_front_07",
+    "lot2_front_08",
+    "lot2_front_09",
+    "lot2_back_00",
+    "lot2_back_02",
+    "lot2_back_03",
+    "lot2_back_04",
+    "lot2_back_05",
+    "lot2_back_06",
+    "lot2_back_07",
 )
 WEATHER_VALUES = {
     # DDP paper order: cloudiness, sun azimuth, sun altitude, fog, wetness,
@@ -151,9 +204,25 @@ def parse_args():
     parser.add_argument("--lidar-static-safety-margin-m", type=float, default=0.10)
     parser.add_argument("--lidar-static-slot-min-cells", type=int, default=6)
     parser.add_argument("--hybrid-path-time-ms", type=float, default=30000.0)
+    parser.add_argument(
+        "--initial-start-direction",
+        type=int,
+        choices=(-1, 1),
+        default=1,
+        help="Initial Hybrid A* gear; -1 is useful for topology diagnostics.",
+    )
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=7.5)
-    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.8)
+    parser.add_argument("--max-online-replans", type=int, default=2)
+    parser.add_argument("--online-replan-path-error-m", type=float, default=0.24)
+    parser.add_argument(
+        "--online-replan-emergency-path-error-m",
+        type=float,
+        default=0.24,
+    )
+    parser.add_argument("--online-replan-stable-frames", type=int, default=4)
+    parser.add_argument("--online-replan-time-ms", type=float, default=20000.0)
 
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument(
@@ -164,10 +233,45 @@ def parse_args():
     )
     parser.add_argument(
         "--test-slot-ids",
-        default=",".join(DEFAULT_TEST_SLOT_IDS),
-        help="Exactly 16 comma-separated Town05 target slot IDs.",
+        default="",
+        help=(
+            "Comma-separated Town05 target slot IDs. Defaults to the paper-style "
+            "16-slot set in seeded mode and all 31 recorded free slots in "
+            "collection-fixed mode."
+        ),
     )
     parser.add_argument("--lane-offset-m", type=float, default=4.5)
+    parser.add_argument(
+        "--start-pose-protocol",
+        choices=("lane-fixed", "reverse-random-six"),
+        default="lane-fixed",
+        help=(
+            "lane-fixed uses the legacy six aisle poses; reverse-random-six "
+            "samples six reproducible nearby poses with the vehicle rear "
+            "facing the target slot."
+        ),
+    )
+    parser.add_argument(
+        "--reverse-start-min-radius-m",
+        type=float,
+        default=4.70,
+    )
+    parser.add_argument(
+        "--reverse-start-max-radius-m",
+        type=float,
+        default=6.50,
+    )
+    parser.add_argument(
+        "--reverse-start-yaw-noise-deg",
+        type=float,
+        default=4.0,
+    )
+    parser.add_argument(
+        "--reverse-start-boundary-clearance-m",
+        type=float,
+        default=0.10,
+        help="Minimum ego-footprint corner distance from the lot/fence boundary.",
+    )
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--stable-frames", type=int, default=20)
     parser.add_argument(
@@ -191,6 +295,15 @@ def parse_args():
         default=DEFAULT_ORIENTATION_TOLERANCE_DEG,
     )
     parser.add_argument("--scene-occupancy-probability", type=float, default=0.65)
+    parser.add_argument(
+        "--scene-mode",
+        choices=("seeded", "collection-fixed"),
+        default="seeded",
+        help=(
+            "seeded=randomized reproducible parked actors; collection-fixed="
+            "the exact non-random parked-vehicle layout used for data collection."
+        ),
+    )
     parser.add_argument(
         "--keep-map-vehicles",
         action="store_true",
@@ -217,6 +330,14 @@ def parse_args():
         help="Diagnostic-only comma-separated fixed-protocol episode IDs.",
     )
     parser.add_argument("--manifest-only", action="store_true")
+    parser.add_argument(
+        "--validate-start-poses-only",
+        action="store_true",
+        help=(
+            "Build the fixed CARLA scene, validate every requested reverse "
+            "start footprint, write the protocol, and exit before driving."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -228,19 +349,29 @@ def slot_by_id():
 
 
 def selected_test_slots(args, slots):
+    default_ids = (
+        COLLECTION_FIXED_FREE_SLOT_IDS
+        if str(args.scene_mode) == "collection-fixed"
+        else DEFAULT_TEST_SLOT_IDS
+    )
+    raw_slot_ids = str(args.test_slot_ids).strip()
     slot_ids = [
         value.strip()
-        for value in str(args.test_slot_ids).split(",")
+        for value in (raw_slot_ids.split(",") if raw_slot_ids else default_ids)
         if value.strip()
     ]
-    if len(slot_ids) != 16 or len(set(slot_ids)) != 16:
-        raise ValueError("--test-slot-ids must contain 16 unique slot IDs")
+    if len(slot_ids) != len(set(slot_ids)):
+        raise ValueError("--test-slot-ids must not contain duplicates")
+    if str(args.scene_mode) == "seeded" and len(slot_ids) != 16:
+        raise ValueError("seeded mode requires exactly 16 unique target slots")
+    if str(args.scene_mode) == "collection-fixed" and not slot_ids:
+        raise ValueError("collection-fixed mode requires at least one target slot")
     selected = []
     for slot_id in slot_ids:
         if slot_id not in slots:
             raise KeyError("test slot is not defined: {}".format(slot_id))
         selected.append(slots[slot_id])
-    if len(selected) != 16:
+    if str(args.scene_mode) == "seeded" and len(selected) != 16:
         raise AssertionError("paper protocol requires 16 target slots")
     return selected
 
@@ -271,6 +402,83 @@ def initial_transform(slot, pose_name, lateral_offset_m, lane_offset_m):
     )
 
 
+def _stable_slot_seed(slot_id):
+    return int(
+        sum(
+            (index + 1) * ord(char)
+            for index, char in enumerate(str(slot_id))
+        )
+    )
+
+
+def reverse_random_transform(
+    slot,
+    radius_m,
+    bearing_offset_deg,
+    yaw_noise_deg,
+):
+    """Place the ego in an aisle fan with its rear facing the target slot."""
+    _inward, _right, target_yaw_deg = slot_axes(slot)
+    # The collector's calibrated target yaw is the parked vehicle's visual
+    # heading toward the driving aisle.  Extending this ray from the slot
+    # center therefore places the ego in the correct aisle, with its rear
+    # pointing back through the selected slot entrance.
+    bearing_deg = float(target_yaw_deg) + float(bearing_offset_deg)
+    bearing = math.radians(bearing_deg)
+    center = np.asarray(
+        [float(slot["x"]), float(slot["y"])],
+        dtype=np.float64,
+    )
+    outward = np.asarray(
+        [math.cos(bearing), math.sin(bearing)],
+        dtype=np.float64,
+    )
+    position = center + float(radius_m) * outward
+    # The vehicle nose follows the outward radial ray.  Consequently its rear
+    # direction (-heading) points back at the selected slot.
+    yaw_deg = bearing_deg + float(yaw_noise_deg)
+    return carla.Transform(
+        carla.Location(
+            x=float(position[0]),
+            y=float(position[1]),
+            z=float(pdc.SPAWN_Z),
+        ),
+        carla.Rotation(yaw=float(yaw_deg)),
+    )
+
+
+def reverse_random_pose_spec(args, slot, repeat_index, pose_index, attempt=0):
+    """Return one deterministic random fan sample, independent of weather."""
+    seed = (
+        int(args.seed) * 1000003
+        + int(repeat_index) * 10007
+        + _stable_slot_seed(slot.get("slot_id", "")) * 101
+        + int(pose_index) * 1009
+        + int(attempt) * 9176
+    )
+    rng = random.Random(seed)
+    radius_min = float(args.reverse_start_min_radius_m)
+    radius_max = max(radius_min, float(args.reverse_start_max_radius_m))
+    if int(attempt) < 80:
+        low, high = REVERSE_RANDOM_BEARING_BINS_DEG[int(pose_index)]
+    elif int(attempt) < 220:
+        # End-of-row slots may lose one side of the nominal fan to a fence.
+        # Search both sides while keeping the vehicle rear directed at the
+        # slot and preferring positions close to the perpendicular axis.
+        low, high = (-26.0, 26.0)
+    else:
+        low, high = (-16.0, 16.0)
+    bearing_offset_deg = rng.uniform(float(low), float(high))
+    yaw_noise_limit = abs(float(args.reverse_start_yaw_noise_deg))
+    yaw_noise_deg = rng.uniform(-yaw_noise_limit, yaw_noise_limit)
+    return {
+        "radius_m": rng.uniform(radius_min, radius_max),
+        "bearing_offset_deg": float(bearing_offset_deg),
+        "yaw_noise_deg": float(yaw_noise_deg),
+        "sample_seed": int(seed),
+    }
+
+
 def task_manifest(args, test_slots):
     weather_names = ["ClearNoon"] if args.weather_set == "core" else ["Same", "Mild", "Large"]
     tasks = []
@@ -279,14 +487,56 @@ def task_manifest(args, test_slots):
         for weather_name in weather_names:
             for slot_index, slot in enumerate(test_slots):
                 scene_seed = int(args.seed) + repeat_index * 1000 + slot_index
-                for pose_name, lateral_offset in INITIAL_POSES:
+                if str(args.start_pose_protocol) == "reverse-random-six":
+                    pose_items = []
+                    for pose_index in range(REVERSE_RANDOM_POSE_COUNT):
+                        spec = reverse_random_pose_spec(
+                            args,
+                            slot,
+                            repeat_index,
+                            pose_index,
+                        )
+                        transform = reverse_random_transform(
+                            slot,
+                            spec["radius_m"],
+                            spec["bearing_offset_deg"],
+                            spec["yaw_noise_deg"],
+                        )
+                        pose_items.append(
+                            (
+                                "reverse_random_{:02d}".format(pose_index + 1),
+                                pose_index,
+                                transform,
+                                spec,
+                            )
+                        )
+                else:
+                    pose_items = []
+                    for pose_index, (pose_name, lateral_offset) in enumerate(
+                        INITIAL_POSES
+                    ):
+                        pose_items.append(
+                            (
+                                pose_name,
+                                pose_index,
+                                initial_transform(
+                                    slot,
+                                    pose_name,
+                                    lateral_offset,
+                                    args.lane_offset_m,
+                                ),
+                                {
+                                    "radius_m": None,
+                                    "bearing_offset_deg": None,
+                                    "yaw_noise_deg": None,
+                                    "lateral_offset_m": float(
+                                        lateral_offset
+                                    ),
+                                },
+                            )
+                        )
+                for pose_name, pose_index, transform, spec in pose_items:
                     episode_id += 1
-                    transform = initial_transform(
-                        slot,
-                        pose_name,
-                        lateral_offset,
-                        args.lane_offset_m,
-                    )
                     _inward, _right, target_yaw = slot_axes(slot)
                     tasks.append(
                         {
@@ -295,7 +545,27 @@ def task_manifest(args, test_slots):
                             "weather": weather_name,
                             "target_slot_id": str(slot["slot_id"]),
                             "initial_pose_name": pose_name,
-                            "initial_lateral_offset_m": float(lateral_offset),
+                            "initial_pose_index": int(pose_index),
+                            "start_pose_protocol": str(
+                                args.start_pose_protocol
+                            ),
+                            "initial_lateral_offset_m": spec.get(
+                                "lateral_offset_m"
+                            ),
+                            "initial_radius_m": spec.get("radius_m"),
+                            "initial_bearing_offset_deg": spec.get(
+                                "bearing_offset_deg"
+                            ),
+                            "initial_yaw_noise_deg": spec.get(
+                                "yaw_noise_deg"
+                            ),
+                            "initial_sample_seed": spec.get("sample_seed"),
+                            "initial_start_direction": (
+                                -1
+                                if str(args.start_pose_protocol)
+                                == "reverse-random-six"
+                                else int(args.initial_start_direction)
+                            ),
                             "scene_seed": int(scene_seed),
                             "initial_x": float(transform.location.x),
                             "initial_y": float(transform.location.y),
@@ -306,6 +576,237 @@ def task_manifest(args, test_slots):
                         }
                     )
     return tasks
+
+
+def footprint_boundary_clearance(candidate_polygon, lot_polygon):
+    candidate = np.asarray(candidate_polygon, dtype=np.float64).reshape((-1, 2))
+    boundary = np.asarray(lot_polygon, dtype=np.float64).reshape((-1, 2))
+    best = float("inf")
+    for point in candidate:
+        for index in range(len(boundary)):
+            best = min(
+                best,
+                pdc.point_segment_distance_xy(
+                    point,
+                    boundary[index],
+                    boundary[(index + 1) % len(boundary)],
+                ),
+            )
+    return float(best)
+
+
+def resolve_reverse_random_tasks(
+    args,
+    tasks,
+    slots_by_id,
+    vehicle,
+    obstacle_polygons,
+):
+    """Resolve six exact, collision-free starts per slot/repeat.
+
+    This runs after the fixed collection scene exists, so baked-in cars,
+    spawned cars, the exact ego bounding box, and the lot/fence boundary all
+    participate in validation.  Weather reuses the same six poses.
+    """
+    lot_polygon = pdc.parking_lot_polygon_world()
+    slot_polygons = [
+        np.asarray(slot["polygon_world"], dtype=np.float32).reshape((-1, 2))
+        for slot in slots_by_id.values()
+    ]
+    boundary_required = max(
+        0.0,
+        float(args.reverse_start_boundary_clearance_m),
+    )
+    resolved_groups = {}
+    for task in tasks:
+        group_key = (
+            int(task["repeat_index"]),
+            str(task["target_slot_id"]),
+        )
+        if group_key in resolved_groups:
+            continue
+        slot = slots_by_id[str(task["target_slot_id"])]
+        accepted = []
+        reject_counts = {}
+        for pose_index in range(REVERSE_RANDOM_POSE_COUNT):
+            chosen = None
+            for attempt in range(600):
+                spec = reverse_random_pose_spec(
+                    args,
+                    slot,
+                    int(task["repeat_index"]) - 1,
+                    pose_index,
+                    attempt=attempt,
+                )
+                transform = reverse_random_transform(
+                    slot,
+                    spec["radius_m"],
+                    spec["bearing_offset_deg"],
+                    spec["yaw_noise_deg"],
+                )
+                footprint = pdc.actor_footprint_world_points_at_transform(
+                    vehicle,
+                    transform,
+                )[:, :2]
+                # The measured aisle between two labelled stall rows can be
+                # a few centimetres shorter than the Model 3 footprint.  Keep
+                # the ego centre in the aisle and cap bumper overhang across a
+                # painted slot line, while retaining exact zero-overlap checks
+                # against vehicles and the lot/fence polygon.
+                safe, reason = pdc.auto_candidate_is_safe(
+                    footprint,
+                    slot_polygons,
+                    obstacle_polygons,
+                    lot_polygon,
+                    allow_slot_overlap=True,
+                )
+                if not safe:
+                    reject_counts[reason] = reject_counts.get(reason, 0) + 1
+                    continue
+                center_xy = np.asarray(
+                    [
+                        float(transform.location.x),
+                        float(transform.location.y),
+                    ],
+                    dtype=np.float64,
+                )
+                slot_overhang_area = 0.0
+                center_inside_slot = False
+                for slot_polygon in slot_polygons:
+                    if pdc.point_in_polygon_xy(center_xy, slot_polygon):
+                        center_inside_slot = True
+                        break
+                    slot_overhang_area = max(
+                        slot_overhang_area,
+                        float(
+                            pdc.convex_polygon_overlap_area(
+                                footprint,
+                                slot_polygon,
+                            )
+                        ),
+                    )
+                if center_inside_slot:
+                    reject_counts["center_inside_slot"] = (
+                        reject_counts.get("center_inside_slot", 0) + 1
+                    )
+                    continue
+                if (
+                    slot_overhang_area
+                    > REVERSE_RANDOM_MAX_SLOT_OVERHANG_AREA_M2 + 1e-6
+                ):
+                    reject_counts["excessive_slot_line_overhang"] = (
+                        reject_counts.get(
+                            "excessive_slot_line_overhang",
+                            0,
+                        )
+                        + 1
+                    )
+                    continue
+                boundary_clearance = footprint_boundary_clearance(
+                    footprint,
+                    lot_polygon,
+                )
+                if boundary_clearance + 1e-6 < boundary_required:
+                    reject_counts["near_lot_or_fence_boundary"] = (
+                        reject_counts.get(
+                            "near_lot_or_fence_boundary",
+                            0,
+                        )
+                        + 1
+                    )
+                    continue
+                if any(
+                    float(np.linalg.norm(center_xy - old["center_xy"]))
+                    < REVERSE_RANDOM_MIN_CENTER_SEPARATION_M
+                    for old in accepted
+                ):
+                    reject_counts["duplicate_start_pose"] = (
+                        reject_counts.get("duplicate_start_pose", 0) + 1
+                    )
+                    continue
+                chosen = {
+                    "transform": transform,
+                    "center_xy": center_xy,
+                    "radius_m": float(spec["radius_m"]),
+                    "bearing_offset_deg": float(
+                        spec["bearing_offset_deg"]
+                    ),
+                    "yaw_noise_deg": float(spec["yaw_noise_deg"]),
+                    "sample_seed": int(spec["sample_seed"]),
+                    "boundary_clearance_m": float(boundary_clearance),
+                    "maximum_slot_overhang_area_m2": float(
+                        slot_overhang_area
+                    ),
+                    "sampling_attempt": int(attempt + 1),
+                }
+                break
+            if chosen is None:
+                raise RuntimeError(
+                    "could not sample six safe reverse starts for {} pose={} "
+                    "rejects={}".format(
+                        slot["slot_id"],
+                        pose_index + 1,
+                        reject_counts,
+                    )
+                )
+            accepted.append(chosen)
+        resolved_groups[group_key] = accepted
+
+    for task in tasks:
+        group_key = (
+            int(task["repeat_index"]),
+            str(task["target_slot_id"]),
+        )
+        resolved = resolved_groups[group_key][int(task["initial_pose_index"])]
+        transform = resolved["transform"]
+        task.update(
+            {
+                "initial_x": float(transform.location.x),
+                "initial_y": float(transform.location.y),
+                "initial_yaw_deg": float(transform.rotation.yaw),
+                "initial_radius_m": float(resolved["radius_m"]),
+                "initial_bearing_offset_deg": float(
+                    resolved["bearing_offset_deg"]
+                ),
+                "initial_yaw_noise_deg": float(resolved["yaw_noise_deg"]),
+                "initial_sample_seed": int(resolved["sample_seed"]),
+                "initial_boundary_clearance_m": float(
+                    resolved["boundary_clearance_m"]
+                ),
+                "initial_maximum_slot_overhang_area_m2": float(
+                    resolved["maximum_slot_overhang_area_m2"]
+                ),
+                "initial_sampling_attempt": int(
+                    resolved["sampling_attempt"]
+                ),
+                "initial_pose_validated": True,
+                "initial_start_direction": -1,
+            }
+        )
+    return {
+        "group_count": int(len(resolved_groups)),
+        "pose_count": int(len(resolved_groups) * REVERSE_RANDOM_POSE_COUNT),
+        "minimum_boundary_clearance_m": float(
+            min(
+                item["boundary_clearance_m"]
+                for group in resolved_groups.values()
+                for item in group
+            )
+        ),
+        "minimum_pose_center_separation_m": float(
+            REVERSE_RANDOM_MIN_CENTER_SEPARATION_M
+        ),
+        "maximum_allowed_slot_overhang_area_m2": float(
+            REVERSE_RANDOM_MAX_SLOT_OVERHANG_AREA_M2
+        ),
+        "maximum_observed_slot_overhang_area_m2": float(
+            max(
+                item["maximum_slot_overhang_area_m2"]
+                for group in resolved_groups.values()
+                for item in group
+            )
+        ),
+    }
 
 
 def set_weather(world, name):
@@ -642,8 +1143,18 @@ def run_driving_episode(
     target_slot,
     all_slots,
     collision_buffer,
+    prediction=None,
+    vehicle_specs=None,
+    parking_boundary_polygon_xy=None,
+    lidar_sensor=None,
+    lidar_buffer=None,
+    lidar_transform=None,
+    parked_vehicles=None,
+    environment_vehicle_objects=None,
 ):
     follower.start(plan, vehicle.get_transform())
+    path_origin_pose = tuple(follower.bev0_origin_pose)
+    active_plan = plan
     start_snapshot = world.get_snapshot()
     start_frame = int(start_snapshot.frame)
     start_sim_time = float(start_snapshot.timestamp.elapsed_seconds)
@@ -657,6 +1168,10 @@ def run_driving_episode(
     collision_buffer["count"] = 0
     lot_polygon = pdc.parking_lot_polygon_world()
     tracking_trace = []
+    replan_error_frames = 0
+    online_replan_count = 0
+    replan_planner_time_s = 0.0
+    replan_attempts = []
 
     while True:
         snapshot = world.get_snapshot()
@@ -677,6 +1192,286 @@ def run_driving_episode(
         transform = vehicle.get_transform()
         speed = live.vehicle_speed_kmh(vehicle)
         command = follower.update(transform, speed, dt=1.0 / float(args.fps))
+        active_quality = (active_plan or {}).get("path_quality") or {}
+        pathological_topology = bool(
+            int(active_quality.get("gear_switches", 0)) >= 3
+            and float(
+                active_quality.get(
+                    "max_same_gear_steer_jump_deg",
+                    0.0,
+                )
+            )
+            > 100.0
+        )
+        active_steer_utilization = (
+            ((active_plan or {}).get("collision_policy") or {}).get(
+                "tracking_steer_utilization"
+            )
+        )
+        active_plan_has_steering_reserve = bool(
+            active_steer_utilization is not None
+            and float(active_steer_utilization) <= 0.92
+        )
+        nominal_multi_cusp_topology = bool(
+            int(active_quality.get("gear_switches", 0)) >= 3
+            and not active_plan_has_steering_reserve
+        )
+        replan_risk_topology = bool(
+            pathological_topology or nominal_multi_cusp_topology
+        )
+        proactive_multi_cusp_replan = bool(
+            (
+                nominal_multi_cusp_topology
+                and int(active_quality.get("gear_switches", 0)) >= 4
+                and follower.segment_index >= 1
+            )
+            or (
+                pathological_topology
+                and follower.segment_index >= 2
+            )
+        )
+        proactive_multi_cusp_replan = bool(
+            proactive_multi_cusp_replan
+            and online_replan_count == 0
+        )
+        current_path_error = (
+            float(command["path_error_m"])
+            if command.get("path_error_m") is not None
+            else None
+        )
+        emergency_replan_threshold_m = (
+            max(
+                0.85,
+                float(args.online_replan_emergency_path_error_m),
+            )
+            if active_plan_has_steering_reserve
+            else max(
+                (
+                    0.80
+                    if online_replan_count > 0
+                    else float(args.online_replan_emergency_path_error_m)
+                ),
+                float(args.online_replan_emergency_path_error_m),
+            )
+        )
+        risk_replan_threshold_m = max(
+            (
+                0.80
+                if online_replan_count > 0
+                else float(args.online_replan_path_error_m)
+            ),
+            float(args.online_replan_path_error_m),
+        )
+        emergency_deviation_replan = bool(
+            current_path_error is not None
+            and current_path_error
+            >= emergency_replan_threshold_m
+        )
+        eligible_for_replan = bool(
+            prediction is not None
+            and vehicle_specs is not None
+            and follower.active
+            and not follower.aborted
+            and current_path_error is not None
+            and (
+                emergency_deviation_replan
+                or (
+                    replan_risk_topology
+                    and follower.segment_index
+                    < len(follower.segments) - 1
+                    and (
+                        proactive_multi_cusp_replan
+                        or current_path_error
+                            >= risk_replan_threshold_m
+                    )
+                )
+            )
+            and online_replan_count < int(args.max_online_replans)
+        )
+        replan_error_frames = (
+            replan_error_frames + 1
+            if eligible_for_replan
+            else 0
+        )
+        if replan_error_frames >= int(args.online_replan_stable_frames):
+            previous_direction = int(
+                follower.segments[follower.segment_index]["direction"]
+            )
+            vehicle.apply_control(
+                carla.VehicleControl(
+                    throttle=0.0,
+                    brake=1.0,
+                    hand_brake=False,
+                )
+            )
+            for _stop_tick in range(max(2, int(args.fps))):
+                world.tick()
+                if live.vehicle_speed_kmh(vehicle) <= 0.35:
+                    break
+            replan_transform = vehicle.get_transform()
+            actor_pose = follower.actor_pose_in_bev0(replan_transform)
+            rear_axle_x = float(vehicle_specs.get("rear_axle_x", -1.386417))
+            rear_axle_y = float(vehicle_specs.get("rear_axle_y", 0.000002))
+            actor_c = math.cos(float(actor_pose[2]))
+            actor_s = math.sin(float(actor_pose[2]))
+            replan_start = (
+                float(actor_pose[0])
+                + actor_c * rear_axle_x
+                - actor_s * rear_axle_y,
+                float(actor_pose[1])
+                + actor_s * rear_axle_x
+                + actor_c * rear_axle_y,
+                float(actor_pose[2]),
+            )
+            direction_attempts = []
+            recovery_candidates = []
+            replan_started = time.perf_counter()
+            for replan_direction in (
+                previous_direction,
+                -previous_direction,
+            ):
+                direction_started = time.perf_counter()
+                candidate_plan = plan_live_cvt_prediction(
+                    prediction,
+                    vehicle_specs=vehicle_specs,
+                    bev_cfg=live.BEV_CFG,
+                    max_time_s=max(
+                        0.01,
+                        float(args.online_replan_time_ms) / 1000.0,
+                    ),
+                    start_direction=replan_direction,
+                    target_slot=active_plan.get("target_slot"),
+                    forward_speed_kmh=float(args.auto_forward_speed_kmh),
+                    reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
+                    terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
+                    initial_speed_kmh=0.0,
+                    parking_boundary_polygon_xy=(
+                        parking_boundary_polygon_xy
+                    ),
+                    start_pose=replan_start,
+                    force_topology_first=True,
+                    compare_opposite_start=False,
+                    goal_yaw_override_deg=active_plan.get(
+                        "goal_yaw_deg"
+                    ),
+                )
+                direction_attempts.append(
+                    {
+                        "strategy": "topology_first",
+                        "start_direction": int(replan_direction),
+                        "elapsed_s": float(
+                            time.perf_counter() - direction_started
+                        ),
+                        "trackable": bool(
+                            candidate_plan.get("trackable")
+                        ),
+                        "message": str(
+                            candidate_plan.get("message", "")
+                        ),
+                        "search_profile": candidate_plan.get(
+                            "search_profile"
+                        ),
+                        "path_length_m": candidate_plan.get(
+                            "path_length_m"
+                        ),
+                        "path_quality_score": candidate_plan.get(
+                            "path_quality_score"
+                        ),
+                        "gear_switches": (
+                            (candidate_plan.get("path_quality") or {}).get(
+                                "gear_switches"
+                            )
+                        ),
+                    }
+                )
+                if candidate_plan.get("trackable"):
+                    recovery_candidates.append(candidate_plan)
+            recovery_plan = (
+                min(
+                    recovery_candidates,
+                    key=lambda item: recovery_candidate_rank(
+                        item,
+                        previous_direction,
+                    ),
+                )
+                if recovery_candidates
+                else direction_attempts[-1]
+            )
+            replan_elapsed = float(time.perf_counter() - replan_started)
+            replan_planner_time_s += replan_elapsed
+            online_replan_count += 1
+            replan_attempts.append(
+                {
+                    "index": int(online_replan_count),
+                    "elapsed_s": replan_elapsed,
+                    "trigger_path_error_m": float(
+                        command.get("path_error_m", 0.0)
+                    ),
+                    "start_pose": list(replan_start),
+                    "trackable": bool(recovery_candidates),
+                    "message": str(recovery_plan.get("message", "")),
+                    "search_profile": recovery_plan.get("search_profile"),
+                    "path_length_m": recovery_plan.get("path_length_m"),
+                    "direction_attempts": direction_attempts,
+                }
+            )
+            print(
+                "[ONLINE REPLAN {}] error={:.3f}m accepted={} attempts={}".format(
+                    online_replan_count,
+                    float(command.get("path_error_m", 0.0)),
+                    bool(recovery_candidates),
+                    [
+                        {
+                            "direction": row["start_direction"],
+                            "ok": row["trackable"],
+                            "time_s": round(row["elapsed_s"], 3),
+                        }
+                        for row in direction_attempts
+                    ],
+                ),
+                flush=True,
+            )
+            replan_error_frames = 0
+            if recovery_candidates:
+                recovery_plan["collision_policy"] = dict(
+                    recovery_plan.get("collision_policy") or {}
+                )
+                recovery_plan["collision_policy"][
+                    "online_recovery"
+                ] = True
+                recovery_plan["collision_policy"][
+                    "time_critical_route"
+                ] = bool(replan_risk_topology)
+                active_plan = recovery_plan
+                follower.start(
+                    recovery_plan,
+                    replan_transform,
+                    path_origin_pose=path_origin_pose,
+                )
+                tracking_trace.append(
+                    {
+                        "elapsed_s": float(
+                            world.get_snapshot().timestamp.elapsed_seconds
+                            - start_sim_time
+                        ),
+                        "x": float(replan_transform.location.x),
+                        "y": float(replan_transform.location.y),
+                        "yaw_deg": float(replan_transform.rotation.yaw),
+                        "speed_kmh": float(live.vehicle_speed_kmh(vehicle)),
+                        "reverse": bool(previous_direction < 0),
+                        "steer": 0.0,
+                        "throttle": 0.0,
+                        "brake": 1.0,
+                        "path_error_m": command.get("path_error_m"),
+                        "nearest_index": None,
+                        "target_index": None,
+                        "planned_speed_kmh": 0.0,
+                        "status": "ONLINE REPLAN {} ACCEPTED".format(
+                            online_replan_count
+                        ),
+                    }
+                )
+                continue
         last_reverse = bool(command["reverse"])
         control = carla.VehicleControl(
             throttle=float(command["throttle"]),
@@ -708,6 +1503,13 @@ def run_driving_episode(
                 "nearest_index": command.get("nearest_index"),
                 "target_index": command.get("target_index"),
                 "planned_speed_kmh": command.get("planned_speed_kmh"),
+                "heading_error_deg": command.get("heading_error_deg"),
+                "desired_bicycle_steer_deg": command.get(
+                    "desired_bicycle_steer_deg"
+                ),
+                "limited_bicycle_steer_deg": command.get(
+                    "limited_bicycle_steer_deg"
+                ),
                 "status": command.get("status", ""),
             }
         )
@@ -755,6 +1557,9 @@ def run_driving_episode(
         "termination_reason": termination_reason,
         "collision_events": list(collision_buffer.get("events", [])),
         "tracking_trace": tracking_trace,
+        "online_replan_count": int(online_replan_count),
+        "replan_planner_time_s": float(replan_planner_time_s),
+        "replan_attempts": replan_attempts,
     }
 
 
@@ -840,10 +1645,63 @@ def build_run_dir(args):
     return run_dir
 
 
+def write_protocol_manifest(
+    protocol_path,
+    args,
+    test_slots,
+    full_task_count,
+    tasks,
+    start_pose_validation=None,
+):
+    initial_pose_definition = (
+        {
+            "mode": "reverse-random-six",
+            "count_per_slot": REVERSE_RANDOM_POSE_COUNT,
+            "bearing_bins_deg": list(REVERSE_RANDOM_BEARING_BINS_DEG),
+            "rear_faces_target": True,
+            "initial_start_direction": -1,
+            "boundary_and_obstacle_validated": bool(start_pose_validation),
+        }
+        if str(args.start_pose_protocol) == "reverse-random-six"
+        else list(INITIAL_POSES)
+    )
+    with open(protocol_path, "w") as stream:
+        json.dump(
+            {
+                "protocol": PROTOCOL_NAME,
+                "args": vars(args),
+                "initial_poses": initial_pose_definition,
+                "start_pose_validation": start_pose_validation,
+                "test_slots": [str(slot["slot_id"]) for slot in test_slots],
+                "full_task_count": int(full_task_count),
+                "task_count": len(tasks),
+                "tasks": tasks,
+            },
+            stream,
+            indent=2,
+        )
+        stream.write("\n")
+
+
 def main():
     args = parse_args()
     if int(args.repeats) <= 0:
         raise ValueError("--repeats must be positive")
+    if str(args.start_pose_protocol) == "reverse-random-six":
+        if str(args.scene_mode) != "collection-fixed":
+            raise ValueError(
+                "reverse-random-six requires --scene-mode collection-fixed "
+                "so the six starts can be validated against the data-collection scene"
+            )
+        if float(args.reverse_start_min_radius_m) <= 0.0:
+            raise ValueError("--reverse-start-min-radius-m must be positive")
+        if (
+            float(args.reverse_start_max_radius_m)
+            < float(args.reverse_start_min_radius_m)
+        ):
+            raise ValueError(
+                "--reverse-start-max-radius-m must be >= the minimum"
+            )
     all_slots = slot_by_id()
     test_slots = selected_test_slots(args, all_slots)
     tasks = task_manifest(args, test_slots)
@@ -885,21 +1743,13 @@ def main():
     episodes_path = os.path.join(run_dir, "benchmark_episodes.csv")
     protocol_path = os.path.join(run_dir, "benchmark_protocol.json")
     summary_path = os.path.join(run_dir, "benchmark_summary.json")
-    with open(protocol_path, "w") as stream:
-        json.dump(
-            {
-                "protocol": PROTOCOL_NAME,
-                "args": vars(args),
-                "initial_poses": list(INITIAL_POSES),
-                "test_slots": [str(slot["slot_id"]) for slot in test_slots],
-                "full_task_count": int(full_task_count),
-                "task_count": len(tasks),
-                "tasks": tasks,
-            },
-            stream,
-            indent=2,
-        )
-        stream.write("\n")
+    write_protocol_manifest(
+        protocol_path,
+        args,
+        test_slots,
+        full_task_count,
+        tasks,
+    )
     print(
         "[BENCHMARK] protocol={} tasks={} repeats={} weather_set={} run_dir={}".format(
             PROTOCOL_NAME,
@@ -938,7 +1788,11 @@ def main():
         settings.fixed_delta_seconds = 1.0 / float(args.fps)
         world.apply_settings(settings)
         bp_lib = world.get_blueprint_library()
-        if not args.keep_map_vehicles:
+        keep_map_vehicles = bool(
+            args.keep_map_vehicles
+            or str(args.scene_mode) == "collection-fixed"
+        )
+        if not keep_map_vehicles:
             try:
                 # CARLA label names differ by packaged build.  The 0.9.15
                 # Windows package exposes Car/Truck/Bus/Motorcycle rather than
@@ -995,12 +1849,73 @@ def main():
                 cfg=pdc.LIDAR_CONFIG,
             )
 
+        if str(args.scene_mode) == "collection-fixed":
+            scene_vehicles = pdc.spawn_parked_vehicles(world, bp_lib)
+            print(
+                "[BENCHMARK] collection-fixed scene: spawned={} baked-in={} "
+                "randomized=0".format(
+                    len(scene_vehicles),
+                    len(environment_vehicle_objects),
+                ),
+                flush=True,
+            )
+            if len(scene_vehicles) != 12:
+                raise RuntimeError(
+                    "collection-fixed scene expected 12 spawned parked vehicles, got {}".format(
+                        len(scene_vehicles)
+                    )
+                )
+
         vehicle_bp = bp_lib.filter(pdc.VEHICLE_FILTER)[0]
         vehicle = world.spawn_actor(
             vehicle_bp,
             initial_transform(test_slots[0], INITIAL_POSES[0][0], INITIAL_POSES[0][1], args.lane_offset_m),
         )
         vehicle_specs = vehicle_specs_from_actor(vehicle, pdc.LIDAR_CONFIG)
+        if str(args.start_pose_protocol) == "reverse-random-six":
+            start_obstacle_polygons = (
+                pdc.collect_auto_collection_obstacle_polygons(
+                    world,
+                    vehicle,
+                    scene_vehicles,
+                    pdc.LIDAR_CONFIG,
+                    static_vehicle_objects=environment_vehicle_objects,
+                )
+            )
+            start_pose_validation = resolve_reverse_random_tasks(
+                args,
+                tasks,
+                all_slots,
+                vehicle,
+                start_obstacle_polygons,
+            )
+            write_protocol_manifest(
+                protocol_path,
+                args,
+                test_slots,
+                full_task_count,
+                tasks,
+                start_pose_validation=start_pose_validation,
+            )
+            print(
+                "[BENCHMARK] safe reverse starts resolved poses={} "
+                "min_boundary_clearance={:.3f}m obstacles={}".format(
+                    start_pose_validation["pose_count"],
+                    start_pose_validation[
+                        "minimum_boundary_clearance_m"
+                    ],
+                    len(start_obstacle_polygons),
+                ),
+                flush=True,
+            )
+            if args.validate_start_poses_only:
+                print(
+                    "[BENCHMARK] reverse start-pose validation complete: {}".format(
+                        protocol_path
+                    ),
+                    flush=True,
+                )
+                return 0
         follower = HybridPathFollower(
             vehicle_specs,
             FollowerConfig(
@@ -1061,29 +1976,37 @@ def main():
                 ),
                 carla.Rotation(yaw=float(task["initial_yaw_deg"])),
             )
-            scene_key = (
-                int(task["repeat_index"]),
-                str(task["weather"]),
-                str(task["target_slot_id"]),
-                int(task["scene_seed"]),
-            )
+            if str(args.scene_mode) == "collection-fixed":
+                scene_key = (
+                    "collection-fixed",
+                    int(task["repeat_index"]),
+                    str(task["weather"]),
+                )
+            else:
+                scene_key = (
+                    "seeded",
+                    int(task["repeat_index"]),
+                    str(task["weather"]),
+                    str(task["target_slot_id"]),
+                    int(task["scene_seed"]),
+                )
             if scene_key != active_scene_key:
-                destroy_actors(scene_vehicles)
-                scene_vehicles = []
                 # Move the ego out of the parking rows before spawning the next
                 # deterministic scene. Otherwise its previous final pose can
                 # make an intended parked obstacle fail to spawn.
                 teleport_vehicle(vehicle, start_transform)
                 world.tick()
                 set_weather(world, task["weather"])
-                scene_vehicles = spawn_scene_vehicles(
-                    world,
-                    bp_lib,
-                    all_slots,
-                    target_slot,
-                    task["scene_seed"],
-                    args.scene_occupancy_probability,
-                )
+                if str(args.scene_mode) == "seeded":
+                    destroy_actors(scene_vehicles)
+                    scene_vehicles = spawn_scene_vehicles(
+                        world,
+                        bp_lib,
+                        all_slots,
+                        target_slot,
+                        task["scene_seed"],
+                        args.scene_occupancy_probability,
+                    )
                 active_scene_key = scene_key
                 world.tick()
 
@@ -1102,14 +2025,47 @@ def main():
             collision_buffer["last_event"] = None
             collision_buffer["count"] = 0
             print(
-                "[BENCH {:03d}/{:03d} START] repeat={} weather={} target={} pose={} seed={}".format(
+                "[BENCH {:03d}/{:03d} START] repeat={} weather={} target={} "
+                "pose={} scene={} radius={}m bearing={}deg boundary={}m gear={}".format(
                     task_index,
                     total,
                     task["repeat_index"],
                     task["weather"],
                     task["target_slot_id"],
                     task["initial_pose_name"],
-                    task["scene_seed"],
+                    (
+                        "collection-fixed"
+                        if str(args.scene_mode) == "collection-fixed"
+                        else "seed:{}".format(task["scene_seed"])
+                    ),
+                    (
+                        "{:.2f}".format(float(task["initial_radius_m"]))
+                        if task.get("initial_radius_m") is not None
+                        else "N/A"
+                    ),
+                    (
+                        "{:.1f}".format(
+                            float(task["initial_bearing_offset_deg"])
+                        )
+                        if task.get("initial_bearing_offset_deg") is not None
+                        else "N/A"
+                    ),
+                    (
+                        "{:.2f}".format(
+                            float(task["initial_boundary_clearance_m"])
+                        )
+                        if task.get("initial_boundary_clearance_m") is not None
+                        else "N/A"
+                    ),
+                    "R"
+                    if int(
+                        task.get(
+                            "initial_start_direction",
+                            args.initial_start_direction,
+                        )
+                    )
+                    < 0
+                    else "D",
                 ),
                 flush=True,
             )
@@ -1198,22 +2154,32 @@ def main():
                         inference_time_s=inference_time_s,
                     )
                 else:
+                    parking_boundary_polygon_xy = (
+                        pdc.world_xy_to_ego_xyz(
+                            pdc.parking_lot_polygon_world(),
+                            vehicle.get_transform(),
+                            z=0.0,
+                        )[:, :2].tolist()
+                    )
                     plan = plan_live_cvt_prediction(
                         prediction,
                         vehicle_specs=vehicle_specs,
                         bev_cfg=live.BEV_CFG,
                         max_time_s=max(0.01, float(args.hybrid_path_time_ms) / 1000.0),
-                        start_direction=1,
+                        start_direction=int(
+                            task.get(
+                                "initial_start_direction",
+                                args.initial_start_direction,
+                            )
+                        ),
                         target_slot=matched_slot,
                         forward_speed_kmh=float(args.auto_forward_speed_kmh),
                         reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                         terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                         initial_speed_kmh=0.0,
-                        parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
-                            pdc.parking_lot_polygon_world(),
-                            vehicle.get_transform(),
-                            z=0.0,
-                        )[:, :2].tolist(),
+                        parking_boundary_polygon_xy=(
+                            parking_boundary_polygon_xy
+                        ),
                     )
                     planner_time_s = float(plan.get("elapsed_s", 0.0))
                     if evaluation_mode(args) == "diagnostic_subset":
@@ -1257,6 +2223,21 @@ def main():
                             target_slot,
                             all_slots,
                             collision_buffer,
+                            prediction=prediction,
+                            vehicle_specs=vehicle_specs,
+                            parking_boundary_polygon_xy=(
+                                parking_boundary_polygon_xy
+                            ),
+                            lidar_sensor=lidar_sensor,
+                            lidar_buffer=lidar_buffer,
+                            lidar_transform=lidar_transform,
+                            parked_vehicles=scene_vehicles,
+                            environment_vehicle_objects=(
+                                environment_vehicle_objects
+                            ),
+                        )
+                        planner_time_s += float(
+                            run_result.get("replan_planner_time_s", 0.0)
                         )
                         if evaluation_mode(args) == "diagnostic_subset":
                             with open(
@@ -1270,6 +2251,22 @@ def main():
                             ) as stream:
                                 json.dump(
                                     run_result.get("tracking_trace", []),
+                                    stream,
+                                    indent=2,
+                                    sort_keys=True,
+                                    default=json_default,
+                                )
+                            with open(
+                                os.path.join(
+                                    run_dir,
+                                    "episode_{:03d}_replans.json".format(
+                                        task_index
+                                    ),
+                                ),
+                                "w",
+                            ) as stream:
+                                json.dump(
+                                    run_result.get("replan_attempts", []),
                                     stream,
                                     indent=2,
                                     sort_keys=True,

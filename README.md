@@ -2,7 +2,7 @@
 
 CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으로 변환하고, semantic LiDAR 장애물 계층과 결합해 사용자가 선택한 빈 주차 슬롯까지 Hybrid A* 경로를 생성·추종하는 자동주차 추론기입니다.
 
-이 저장소는 2026-07-21 기준 라이브 추론 코드와 문서를 정리한 공개용 패키지입니다. 권장 실행 모델은 전체 날씨 통합 데이터로 학습한 Model 5입니다.
+이 저장소는 2026-07-28 기준 라이브 추론 코드와 문서를 정리한 공개용 패키지입니다. 권장 CVT 모델은 전체 날씨 통합 데이터로 학습한 Model 5이며, 최신 추론기는 Semantic LiDAR 보행자 추적과 Q-learning 정지 게이트를 함께 지원합니다.
 
 ## 최종 결과 한눈에 보기
 
@@ -39,7 +39,11 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 - Pure Pursuit, 계획 조향 feed-forward, yaw 보정 결합
 - 곡률·기어·가속·감속을 반영한 시간 매개화 trajectory
 - 종단 `TRACK → INSERT → ALIGN → STOP` 제어
-- 실행 중 CARLA 날씨 변경과 정지 객체 생성·삭제
+- Semantic LiDAR actor ID를 이용한 보행자 프레임 간 추적과 이동 방향·속도 추정
+- 0/0.5/1/2초 등속도 보행자 궤적과 TTC 위험을 BEV에 표시
+- `17,280 상태 × 2 행동(normal/stop)` tabular Q-learning 정지 게이트
+- Q-learning `stop` 선택 시 평활화 없이 `throttle=0`, `brake=1.0` 적용
+- 실행 중 CARLA 날씨 변경과 이동·정지 보행자 및 정적 객체 생성·삭제
 - 4카메라, CVT BEV, LiDAR 객체, 경로 및 제어 로그 저장
 
 ## 저장소 구성
@@ -57,6 +61,10 @@ CARLA `Town05`에서 전·후·좌·우 카메라 영상을 CVT로 BEV 표현으
 │  ├─ live_cvt_hybrid_astar.py
 │  ├─ hybrid_astar_8ch_bev.py
 │  ├─ carla_hybrid_path_follower.py
+│  ├─ dynamic_obstacle_avoidance.py
+│  ├─ dynamic_avoidance_qlearning.py
+│  ├─ dynamic_avoidance_training_env.py
+│  ├─ train_dynamic_avoidance_qlearning.py
 │  └─ ...
 ├─ tests/                            # 추론·LiDAR·플래너 회귀 테스트
 ├─ docs/                             # 전체 구조와 CARLA 차량 명세
@@ -411,6 +419,16 @@ powershell.exe -ExecutionPolicy Bypass -File .\start_model4.ps1
 .\start_latest.ps1 --no-load-world --hybrid-path-time-ms 30000
 ```
 
+Q-learning 정지 게이트를 시작부터 선택하고, 별도 규칙 안전 실드 없이 Q-table의 결정만 확인하려면 다음과 같이 실행합니다.
+
+```powershell
+.\start_latest.ps1 `
+  --dynamic-policy-mode qlearning `
+  --no-dynamic-safety-shield
+```
+
+기본 Q 체크포인트는 `checkpoints/dynamic_avoidance_qlearning_stop_gate/best.npz`입니다. 실행 중 `Q` 키로 사용 가능한 `SAC → Q-learning → rule` 정책을 순환할 수 있습니다.
+
 ## 고정 폐루프 벤치마크
 
 논문식 16개 슬롯 × 6개 초기 자세는 별도 비대화형 실행기로 평가합니다. 로컬 경로를 자동 탐색하며, 기본 위치가 아닌 경우에만 환경 변수를 지정합니다.
@@ -442,17 +460,19 @@ Pygame 추론 창:
 - `R`: 차량을 정지시키고 CVT + LiDAR 동기 추론
 - BEV의 초록색 슬롯 클릭: 선택 슬롯 자동주차 시작
 - `1`~`5`: 모델 슬롯 변경
+- `Q`: SAC / Q-learning / TTC 규칙 정책 순환
 - `L`: semantic LiDAR 켜기/끄기
 - `P`: 스냅샷 저장
 - `C` / `Shift+C`: 다음/이전 날씨 프리셋
 - `W/S/A/D/Space`: 수동 조작 및 자동주차 해제
 - `Esc`: 종료
 
-Top-down 창 우클릭:
+Top-down 창 마우스 조작:
 
-- 우클릭: 정지 보행자 생성
+- 우클릭: 화면 가로 방향으로 ±2m를 왕복하는 이동 보행자 생성
+- `Alt` + 우클릭: 정지 보행자 생성
+- 휠 클릭: 정지 보행자 생성
 - `Shift` + 우클릭: 정지 차량 생성
-- `Alt` + 우클릭: 박스 생성
 - `Alt+Shift` + 우클릭: 콘 생성
 - `Alt+Ctrl` + 우클릭: 화분 생성
 - `Ctrl` + 우클릭: 가장 가까운 클릭 생성 객체 삭제
@@ -463,8 +483,8 @@ Top-down 창 우클릭:
 |---|---:|
 | 전진 접근 | 7.5 km/h |
 | 후진 접근 | 5.0 km/h |
-| 종단 삽입 | 2.0 km/h |
-| 종단 yaw 정렬 | 1.4 km/h |
+| 종단 삽입 | 2.8 km/h 이하 |
+| 종단 yaw 정렬 | 2.2 km/h 이하 |
 
 최종 정지는 남은 경로, 위치 오차, yaw 오차와 속도 조건을 모두 만족할 때만 수행합니다.
 
@@ -476,10 +496,13 @@ Top-down 창 우클릭:
 - `inference_log.csv`
 - `autopark_control_log.csv`
 - `parking_benchmark_episodes.csv`
+- `dynamic_obstacle_log.csv`
 - `snapshots/*.png`
 - CVT 워커 stdout/stderr 로그
 
 추론 로그에는 현재 모델, 날씨, CVT 검출 수, LiDAR 프레임·객체/셀 수·분류별 점 수·차단 슬롯 수와 제어 상태가 기록됩니다. `parking_benchmark_episodes.csv`에는 선택한 목표 좌표, 최종 오차, 충돌, timeout, AIT와 planner 시간이 에피소드별로 기록됩니다.
+
+`autopark_control_log.csv`에는 `dynamic_q_state`, `dynamic_q_action`, `dynamic_q_value`, `dynamic_speed_scale`, safety-shield 상태가 추가로 기록됩니다. `dynamic_obstacle_log.csv`에는 LiDAR가 추정한 보행자 위치·속도·진행 방향과 semantic-tag 보정 결과가 저장됩니다.
 
 벤치마크 실행 결과를 다시 집계하려면:
 
@@ -495,9 +518,8 @@ python scripts\summarize_parking_benchmark.py run-logs --format markdown
 $env:CARLA_ROOT = 'D:\CARLA_0.9.15'
 $env:CARLA_PYTHON_EXE = 'D:\CARLA_0.9.15\.python370\python.exe'
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass `
-  -File .\run_carla_python370.ps1 `
-  -m unittest discover -s tests -v
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `
+  "& '.\run_carla_python370.ps1' -PythonArgs @('-m','unittest','discover','-s','tests','-v')"
 ```
 
 CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
@@ -507,10 +529,12 @@ CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
   -m tests.test_cvt_three_class_schema
 ```
 
-2026-07-21 기준 CARLA 경로가 설정된 Python 3.7에서 자동 테스트 **65개**가 통과했습니다.
+2026-07-28 기준 라이브·플래너·벤치마크 테스트 78개와 동적 추적·Q-learning·SAC 테스트 20개, 총 **98개**가 통과했습니다. Torch가 필요한 테스트는 Python 3.11 학습 환경에서 분리해 실행합니다.
 
 ## 문서
 
+- [2026-07-28 최신 통합 추론기 사양](docs/LATEST_INFERENCE_SPEC_KR.md)
+- [Q-learning Stop Gate 구현·보상·학습 결과](docs/Q_LEARNING_STOP_GATE_KR.md)
 - [전체 추론·LiDAR·경로 생성·추종 구조](docs/CVT_HYBRID_ASTAR_ROLLING_BEV_AUTOPARK_ARCHITECTURE_KR.md)
 - [CVT 후처리 및 CARLA Ego 차량 통합 명세](docs/CVT_INFERENCE_POSTPROCESS_EGO_VEHICLE_SPEC_KR.md)
 - [CARLA 폐루프 주차 성능 평가·논문 지표·현재 결과](docs/PARKING_BENCHMARK_KR.md)
@@ -518,4 +542,4 @@ CVT 구형 2클래스 및 확장 3클래스 스키마 CPU smoke test:
 
 ## 데이터와 보안
 
-Git 추적 대상에는 원본 학습 데이터셋, CARLA 바이너리, 전체 실행 로그, 가상환경과 모델 가중치를 포함하지 않습니다. `docs/assets/`와 `docs/cvt_inference_assets/`에는 README와 기술 문서 설명에 필요한 실제 수집·추론 검수 이미지 4장만 선별해 포함했습니다. 워커의 기본 `authkey`는 localhost 프로세스 간 연결 식별용이며 외부 서비스 비밀키가 아닙니다.
+Git 추적 대상에는 원본 학습 데이터셋, CARLA 바이너리, 전체 실행 로그, 가상환경과 대용량 신경망 가중치를 포함하지 않습니다. 재현 가능한 21KB tabular Q-learning 체크포인트만 예외적으로 포함합니다. `docs/assets/`와 `docs/cvt_inference_assets/`에는 README와 기술 문서 설명에 필요한 검수 이미지만 선별해 포함했습니다. 워커의 기본 `authkey`는 localhost 프로세스 간 연결 식별용이며 외부 서비스 비밀키가 아닙니다.

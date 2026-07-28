@@ -34,6 +34,14 @@ DEFAULT_BEV_CFG = {
     "output_w": 200,
 }
 
+# A path that continuously consumes the nominal 98% steering lattice leaves
+# almost no authority for the closed-loop controller to reject the small pose
+# error accumulated after a cusp.  Reserve ten percent of the physical wheel
+# range for feedback.  The nominal 98% solution remains a last-resort
+# geometric fallback for a genuinely tight initial pose; online recovery can
+# switch to the robust envelope after that pose has been cleared.
+TRACKABLE_STEER_UTILIZATION = 0.90
+
 
 def vehicle_config_from_live_specs(specs=None):
     specs = dict(specs or {})
@@ -517,6 +525,73 @@ def _candidate_quality(result, states, vehicle, goal_offset_m):
     return float(score), metrics
 
 
+def recovery_candidate_rank(plan, previous_direction):
+    """Rank an online-recovery path by executable time and tracking risk.
+
+    Keeping the current gear direction is only a tie-breaker.  A route with
+    fewer cusps, lower predicted duration, and steering feedback reserve is
+    normally faster in CARLA and is less likely to cut into a parked vehicle
+    than a same-direction high-curvature path.
+    """
+    if not bool((plan or {}).get("trackable")):
+        return (float("inf"),) * 6
+    quality = (plan or {}).get("path_quality") or {}
+    policy = (plan or {}).get("collision_policy") or {}
+    profile = str((plan or {}).get("search_profile") or "")
+    gear_switches = int(quality.get("gear_switches", 999))
+    duration_s = float(
+        ((plan or {}).get("trajectory_profile") or {}).get(
+            "duration_s",
+            float("inf"),
+        )
+    )
+    if not math.isfinite(duration_s):
+        # A conservative 2.5 km/h fallback makes older saved plans rankable.
+        duration_s = float(
+            quality.get(
+                "path_length_m",
+                (plan or {}).get("path_length_m", float("inf")),
+            )
+        ) / (2.5 / 3.6)
+    steer_utilization = policy.get("tracking_steer_utilization")
+    has_feedback_reserve = bool(
+        steer_utilization is not None
+        and float(steer_utilization) <= 0.92
+    )
+    steer_jump_deg = float(
+        quality.get("max_same_gear_steer_jump_deg", 0.0)
+    )
+    high_curvature_profile = "high_curvature" in profile
+    if has_feedback_reserve:
+        tracking_risk_penalty_s = 0.0
+    elif high_curvature_profile:
+        tracking_risk_penalty_s = 6.0
+    elif steer_jump_deg > 100.0:
+        tracking_risk_penalty_s = 4.0
+    else:
+        tracking_risk_penalty_s = 1.5
+    direction_penalty_s = (
+        0.0
+        if int((plan or {}).get("initial_start_direction", 0))
+        == int(previous_direction)
+        else 0.25
+    )
+    execution_score = (
+        duration_s
+        + 3.0 * float(gear_switches)
+        + tracking_risk_penalty_s
+        + direction_penalty_s
+    )
+    return (
+        float(execution_score),
+        float(tracking_risk_penalty_s),
+        int(gear_switches),
+        float(duration_s),
+        float(direction_penalty_s),
+        float((plan or {}).get("path_quality_score", float("inf"))),
+    )
+
+
 def _wide_detour_planner_config(time_budget_s, terminal_dock_enabled=True):
     """A feasibility-first Hybrid A* profile for long obstacle detours.
 
@@ -580,6 +655,38 @@ def _physical_clearance_detour_config(time_budget_s):
     return config
 
 
+def _topology_first_detour_config(time_budget_s):
+    """Fast coarse-lattice search for distant, constrained parking routes.
+
+    The precision lattice is intentionally conservative about how quickly the
+    steering index may change and at which steering angles a gear change may
+    occur.  In a dense fixed parking scene that can disconnect a valid
+    multi-point route before any useful topology is found.  This profile uses
+    a coarser state key and broader physically valid controls to discover the
+    route first; every propagated pose and terminal dock is still checked with
+    the exact vehicle collision model.
+    """
+    config = _physical_clearance_detour_config(time_budget_s)
+    config.xy_resolution = 0.40
+    config.yaw_resolution_deg = 10.0
+    config.primitive_length = 0.80
+    config.integration_step = 0.05
+    config.steering_samples = 11
+    config.max_steer_index_delta = 3
+    config.gear_switch_steer_bins = 5
+    config.heuristic_weight = 6.0
+    config.analytic_distance = 12.0
+    config.relaxed_analytic_distance = 14.0
+    config.analytic_interval = 2
+    config.analytic_min_expansions = 4
+    config.relaxed_refine_expansions = 180
+    config.terminal_dock_distances_m = (3.20, 2.40, 1.60, 1.20)
+    config.terminal_first_candidate_fraction = 0.72
+    config.terminal_candidate_min_time_s = 0.80
+    config.terminal_continue_after_gear_switches = 2
+    return config
+
+
 def _guided_quality_planner_config(time_budget_s):
     """High-resolution, smooth and clearance-aware refinement profile."""
     budget = max(0.10, float(time_budget_s))
@@ -629,10 +736,14 @@ def plan_live_cvt_prediction(
     target_slot=None,
     forward_speed_kmh=7.5,
     reverse_speed_kmh=5.0,
-    terminal_speed_kmh=2.0,
-    terminal_alignment_speed_kmh=1.4,
+    terminal_speed_kmh=2.8,
+    terminal_alignment_speed_kmh=2.2,
     initial_speed_kmh=0.0,
     parking_boundary_polygon_xy=None,
+    start_pose=None,
+    force_topology_first=False,
+    compare_opposite_start=True,
+    goal_yaw_override_deg=None,
 ):
     """Generate an exact ego-frame parking path from one live CVT result."""
     if prediction is None:
@@ -649,12 +760,32 @@ def plan_live_cvt_prediction(
 
     bev_cfg = dict(DEFAULT_BEV_CFG if bev_cfg is None else bev_cfg)
     vehicle = vehicle_config_from_live_specs(vehicle_specs)
-    target_range_m = math.hypot(
-        float(center[0]) - float(vehicle.bbox_center_x),
-        float(center[1]) - float(vehicle.bbox_center_y),
+    start = (
+        vehicle.center_to_rear(
+            vehicle.bbox_center_x,
+            vehicle.bbox_center_y,
+            0.0,
+        )
+        if start_pose is None
+        else (
+            float(start_pose[0]),
+            float(start_pose[1]),
+            wrap_pi(float(start_pose[2])),
+        )
     )
-    far_edge_route = target_range_m >= 7.50
-    prefer_shortest_terminal = target_range_m < 7.25
+    start_center = vehicle.rear_to_center(
+        float(start[0]),
+        float(start[1]),
+        float(start[2]),
+    )
+    target_range_m = math.hypot(
+        float(center[0]) - float(start_center[0]),
+        float(center[1]) - float(start_center[1]),
+    )
+    far_edge_route = bool(force_topology_first) or target_range_m >= 7.50
+    prefer_shortest_terminal = (
+        True if force_topology_first else target_range_m < 7.25
+    )
     opposite_boundary_m = _opposite_lateral_boundary_distance(
         parking_boundary_polygon_xy,
         float(center[1]),
@@ -667,7 +798,7 @@ def plan_live_cvt_prediction(
     )
     approach_side = (
         "right"
-        if float(center[1]) < float(vehicle.bbox_center_y)
+        if float(center[1]) < float(start_center[1])
         else "left"
     )
     # CARLA's closed-loop steering response is measurably asymmetric in the
@@ -687,9 +818,29 @@ def plan_live_cvt_prediction(
         bev_cfg,
         lidar_clearance_mode="physical",
     )
-    start = vehicle.center_to_rear(vehicle.bbox_center_x, vehicle.bbox_center_y, 0.0)
-    ego_center = (float(vehicle.bbox_center_x), float(vehicle.bbox_center_y))
-    reverse_yaw, reverse_yaw_info = _select_reverse_parking_yaw(target, center, ego_center)
+    ego_center = (float(start_center[0]), float(start_center[1]))
+    if goal_yaw_override_deg is None:
+        reverse_yaw, reverse_yaw_info = _select_reverse_parking_yaw(
+            target,
+            center,
+            ego_center,
+        )
+    else:
+        reverse_yaw = wrap_pi(
+            math.radians(float(goal_yaw_override_deg))
+        )
+        reverse_yaw_info = {
+            "reverse_parking_enforced": True,
+            "reverse_aisle_score_m": None,
+            "reverse_goal_yaw_candidates_deg": [
+                math.degrees(float(reverse_yaw)),
+                math.degrees(wrap_pi(float(reverse_yaw) + math.pi)),
+            ],
+            "rejected_front_in_yaw_deg": math.degrees(
+                wrap_pi(float(reverse_yaw) + math.pi)
+            ),
+            "goal_yaw_override_deg": math.degrees(float(reverse_yaw)),
+        }
     yaw_candidates = [reverse_yaw]
     dock_distance = 2.4
     yaw_candidates.sort(
@@ -702,8 +853,31 @@ def plan_live_cvt_prediction(
     started = time.perf_counter()
     total_budget_s = max(0.50, float(max_time_s))
     hard_deadline = started + total_budget_s
+    # Straight terminal docking is preferred, but it must not consume the
+    # entire global budget before the collision-checked curved fallback gets a
+    # chance.  The previously unreachable fallback solves tight diagonal
+    # starts in roughly 9 seconds (topology plus guided refinement).
+    fallback_reserve_s = (
+        max(15.0, 0.50 * total_budget_s)
+        if (
+            not force_topology_first
+            and not far_edge_route
+            and approach_side == "right"
+            and total_budget_s >= 15.0
+        )
+        else 0.0
+    )
+    fallback_reserve_s = min(
+        fallback_reserve_s,
+        max(0.0, total_budget_s - 2.0),
+    )
+    search_deadline = hard_deadline - fallback_reserve_s
 
     def remaining_budget_s():
+        return max(0.0, search_deadline - time.perf_counter())
+
+    def remaining_hard_budget_s():
+        """Return this call's unspent global wall-clock budget."""
         return max(0.0, hard_deadline - time.perf_counter())
 
     planning_candidates = []
@@ -744,29 +918,36 @@ def plan_live_cvt_prediction(
         if far_edge_route:
             candidate_budget = min(
                 remaining,
-                max(8.0, 0.40 * total_budget_s),
+                max(15.0, 0.50 * total_budget_s),
             )
-            config = _physical_clearance_detour_config(candidate_budget)
+            config = _topology_first_detour_config(candidate_budget)
             config.terminal_prefer_shortest_first = (
                 prefer_shortest_terminal
             )
+            topology_obstacle = cv2.erode(
+                np.asarray(physical_obstacle, dtype=np.uint8),
+                np.ones((3, 3), dtype=np.uint8),
+                iterations=1,
+            ).astype(bool)
             planner = HybridAStarPlanner(
                 vehicle,
                 config,
-                physical_obstacle,
-                terminal_obstacle_mask=physical_obstacle,
+                topology_obstacle,
+                terminal_obstacle_mask=topology_obstacle,
             )
             result = planner.plan_with_terminal_dock(
                 start,
                 goal,
                 start_direction=start_direction,
             )
-            search_profile = "physical_clearance_detour"
+            search_profile = "topology_first_raster_shell"
             collision_policy = {
                 "approach": "exact_vehicle_on_filtered_lidar_cells",
                 "terminal": "exact_vehicle_on_filtered_lidar_cells",
                 "physical_vehicle_footprint_preserved": True,
                 "tsr_first_far_edge_topology": True,
+                "coarse_topology_exact_collision_checked": True,
+                "removed_outer_raster_shell_m": 0.10,
             }
         else:
             # Common near/middle poses retain the fast, precise first pass.
@@ -1013,7 +1194,10 @@ def plan_live_cvt_prediction(
         ):
             raster_recovery_path = (
                 search_profile
-                == "physical_clearance_raster_shell_recovery"
+                in (
+                    "physical_clearance_raster_shell_recovery",
+                    "topology_first_raster_shell",
+                )
             )
             far_metrics = path_quality_metrics(
                 np.asarray(result.states, dtype=np.float64),
@@ -1434,6 +1618,158 @@ def plan_live_cvt_prediction(
                     )
                 )
 
+        # Closed-loop CARLA tracking is unreliable when a lattice path spends
+        # several metres at 98% of the physical steering limit, especially
+        # across multiple cusps.  Search the same exact collision map with a
+        # measured steering envelope and prefer that trackable route whenever one
+        # exists.  The 98% result remains the fallback for genuinely tight
+        # scenes, so planning TSR is not reduced by the trackability pass.
+        tracking_metrics = path_quality_metrics(
+            np.asarray(result.states, dtype=np.float64),
+            vehicle,
+        )
+        original_gear_switches = int(tracking_metrics["gear_switches"])
+        original_path_length_m = float(tracking_metrics["path_length_m"])
+        trackability_risk = (
+            original_gear_switches >= 3
+            or float(tracking_metrics["steering_effort_m"]) > 5.5
+        )
+        trackability_remaining = remaining_budget_s()
+        if trackability_risk and trackability_remaining > 0.10:
+            trackable_vehicle = vehicle_config_from_live_specs(vehicle_specs)
+            trackable_vehicle.safety_margin = float(vehicle.safety_margin)
+            trackable_vehicle.planning_steer_utilization = (
+                TRACKABLE_STEER_UTILIZATION
+            )
+            trackable_obstacle = obstacle_mask_from_prediction(
+                prediction,
+                target,
+                trackable_vehicle,
+                bev_cfg,
+                lidar_clearance_mode="physical",
+            )
+            removed_raster_shell = bool(
+                far_edge_route
+                or collision_policy.get(
+                    "removed_outer_raster_shell_m",
+                    0.0,
+                )
+            )
+            if removed_raster_shell:
+                trackable_obstacle = cv2.erode(
+                    np.asarray(trackable_obstacle, dtype=np.uint8),
+                    np.ones((3, 3), dtype=np.uint8),
+                    iterations=1,
+                ).astype(bool)
+            if (
+                parking_boundary_polygon_xy is not None
+                and collision_policy.get(
+                    "parking_center_polygon_guard",
+                    False,
+                )
+            ):
+                trackable_obstacle = _with_parking_center_guard(
+                    trackable_obstacle,
+                    parking_boundary_polygon_xy,
+                    trackable_vehicle,
+                    bev_cfg,
+                    center_buffer_m=0.80,
+                )
+            trackability_budget = min(
+                trackability_remaining,
+                max(14.0, 0.55 * total_budget_s),
+            )
+            trackability_config = _topology_first_detour_config(
+                trackability_budget
+            )
+            # Penalize extra cusps heavily in the execution-oriented pass.
+            # The geometric solution remains available as the fallback when a
+            # simpler route cannot be found within this pass's time budget.
+            trackability_config.gear_switch_cost = 16.0
+            # Prefer the short dock in a constrained aisle, but use the long
+            # alignment corridor when the opposite side is genuinely open.
+            # The latter adds useful closed-loop clearance and prevents a
+            # geometrically valid 1.2 m staging solution from grazing a car
+            # while tracking a high-curvature reverse arc.
+            trackability_config.terminal_prefer_shortest_first = not (
+                opposite_boundary_m is not None
+                and float(opposite_boundary_m) > 25.0
+            )
+            trackability_result = HybridAStarPlanner(
+                trackable_vehicle,
+                trackability_config,
+                trackable_obstacle,
+                terminal_obstacle_mask=trackable_obstacle,
+            ).plan_with_terminal_dock(
+                start,
+                goal,
+                start_direction=start_direction,
+            )
+            trackable_center_inside = (
+                trackability_result.success
+                and (
+                    parking_boundary_polygon_xy is None
+                    or _vehicle_center_path_inside_polygon(
+                        trackability_result.states,
+                        trackable_vehicle,
+                        parking_boundary_polygon_xy,
+                    )
+                )
+            )
+            trackability_metrics = (
+                path_quality_metrics(
+                    np.asarray(trackability_result.states, dtype=np.float64),
+                    trackable_vehicle,
+                )
+                if trackability_result.success
+                else None
+            )
+            # Robust execution is more valuable than a short nominal path.
+            # The old 15% length cap rejected collision-free reduced-steer
+            # detours and then sent an uncorrectable full-lock path to CARLA.
+            # A 60% detour at parking speed still fits the 40 s protocol for
+            # the route lengths in this benchmark.  Permit one extra cusp only
+            # as a last geometric trade-off; the elevated cusp cost keeps it
+            # from winning when an equally robust simpler route exists.
+            trackability_shape_ok = bool(
+                trackability_metrics is not None
+                and int(trackability_metrics["gear_switches"])
+                <= original_gear_switches + 1
+                and float(trackability_metrics["path_length_m"])
+                <= 1.60 * original_path_length_m
+            )
+            if trackable_center_inside and trackability_shape_ok:
+                result = trackability_result
+                vehicle = trackable_vehicle
+                config = trackability_config
+                search_profile = "reduced_steer_trackability"
+                collision_policy = dict(collision_policy)
+                collision_policy.update(
+                    {
+                        "approach": "exact_vehicle_on_filtered_lidar_cells",
+                        "terminal": "exact_vehicle_on_filtered_lidar_cells",
+                        "physical_vehicle_footprint_preserved": True,
+                        "tracking_steer_utilization": float(
+                            TRACKABLE_STEER_UTILIZATION
+                        ),
+                        "trackability_replan": True,
+                    }
+                )
+                if removed_raster_shell:
+                    collision_policy[
+                        "removed_outer_raster_shell_m"
+                    ] = 0.10
+            else:
+                failures.append(
+                    "reduced-steer trackability search: {}".format(
+                        trackability_result.message
+                        if not trackability_result.success
+                        else "candidate added gear switches or excessive length"
+                        if not trackability_shape_ok
+                        else "candidate path exited parking polygon"
+                    )
+                )
+
         final = result.states[-1]
         final_corners = vehicle.corners_from_rear(float(final[0]), float(final[1]), float(final[2]))
         inside = all(point_in_polygon(corner, polygon, tolerance=0.18) for corner in final_corners)
@@ -1518,6 +1854,12 @@ def plan_live_cvt_prediction(
         centers = [vehicle.rear_to_center(float(row[0]), float(row[1]), float(row[2]))[:2] for row in states]
         quality_score, quality_metrics = _candidate_quality(result, states, vehicle, goal_offset)
         planner_kind = (
+            "hybrid_astar_reduced_steer_trackability"
+            if search_profile == "reduced_steer_trackability"
+            else
+            "hybrid_astar_topology_first_exact_collision"
+            if search_profile == "topology_first_raster_shell"
+            else
             "precise_hybrid_astar_physical_clearance_detour_refined"
             if search_profile == "physical_clearance_detour_refined"
             else
@@ -1598,6 +1940,101 @@ def plan_live_cvt_prediction(
         selected = successes[0][1]
         selected["evaluated_candidate_count"] = len(successes)
         selected["elapsed_s"] = float(time.perf_counter() - started)
+        selected["initial_start_direction"] = int(start_direction)
+        selected_quality = selected.get("path_quality") or {}
+        opposite_budget_s = remaining_hard_budget_s()
+        retry_opposite = bool(
+            compare_opposite_start
+            and start_pose is None
+            and not force_topology_first
+            and total_budget_s >= 10.0
+            and opposite_budget_s >= 0.50
+            and int(selected_quality.get("gear_switches", 0)) >= 3
+        )
+        if retry_opposite:
+            opposite = plan_live_cvt_prediction(
+                prediction,
+                vehicle_specs=vehicle_specs,
+                bev_cfg=bev_cfg,
+                # The opposite direction shares the original global
+                # deadline.  It must not start a second full-duration search.
+                max_time_s=opposite_budget_s,
+                start_direction=-int(start_direction),
+                target_slot=target,
+                forward_speed_kmh=forward_speed_kmh,
+                reverse_speed_kmh=reverse_speed_kmh,
+                terminal_speed_kmh=terminal_speed_kmh,
+                terminal_alignment_speed_kmh=(
+                    terminal_alignment_speed_kmh
+                ),
+                initial_speed_kmh=initial_speed_kmh,
+                parking_boundary_polygon_xy=(
+                    parking_boundary_polygon_xy
+                ),
+                start_pose=None,
+                force_topology_first=False,
+                compare_opposite_start=False,
+                goal_yaw_override_deg=goal_yaw_override_deg,
+            )
+
+            def execution_rank(plan):
+                quality = (plan or {}).get("path_quality") or {}
+                if not bool((plan or {}).get("trackable")):
+                    return float("inf")
+                return (
+                    float(quality.get("path_length_m", float("inf")))
+                    + 5.0 * float(quality.get("gear_switches", 0))
+                    + 0.02
+                    * float(
+                        quality.get(
+                            "steering_total_variation_deg",
+                            0.0,
+                        )
+                    )
+                )
+
+            candidate_summaries = []
+            for candidate_index, candidate in enumerate(
+                (selected, opposite)
+            ):
+                quality = (candidate or {}).get("path_quality") or {}
+                candidate_summaries.append(
+                    {
+                        "start_direction": int(
+                            candidate.get(
+                                "initial_start_direction",
+                                (
+                                    int(start_direction)
+                                    if candidate_index == 0
+                                    else -int(start_direction)
+                                ),
+                            )
+                        ),
+                        "trackable": bool(candidate.get("trackable")),
+                        "path_length_m": candidate.get("path_length_m"),
+                        "gear_switches": quality.get("gear_switches"),
+                        "execution_rank": execution_rank(candidate),
+                    }
+                )
+            if execution_rank(opposite) + 1e-6 < execution_rank(selected):
+                selected = opposite
+            selected_quality = selected.get("path_quality") or {}
+            selected["dual_start_direction_selection"] = True
+            selected["start_direction_candidates"] = candidate_summaries
+            selected["collision_policy"] = dict(
+                selected.get("collision_policy") or {}
+            )
+            if float(
+                selected_quality.get(
+                    "max_same_gear_steer_jump_deg",
+                    0.0,
+                )
+            ) > 100.0:
+                selected["collision_policy"][
+                    "time_critical_route"
+                ] = True
+            selected["elapsed_s"] = float(time.perf_counter() - started)
+            selected["planning_budget_s"] = float(total_budget_s)
         return selected
 
     # The selected slot is authoritative.  If the staged terminal approach is
@@ -1606,7 +2043,15 @@ def plan_live_cvt_prediction(
     # slot.  This deliberately relaxes only the perfectly straight docking
     # shape.  It still requires the selected reverse-only yaw and a continuous
     # final reverse segment, in addition to hard collision checking.
+    search_deadline = hard_deadline
     fallback_deadline = hard_deadline
+    vehicle = vehicle_config_from_live_specs(vehicle_specs)
+    vehicle.safety_margin = 0.15
+    direct_fallback_obstacle = cv2.erode(
+        np.asarray(physical_obstacle, dtype=np.uint8),
+        np.ones((3, 3), dtype=np.uint8),
+        iterations=1,
+    ).astype(bool)
     for _, yaw, candidate_center, goal_offset in planning_candidates[:6]:
         remaining = fallback_deadline - time.perf_counter()
         if remaining <= 0.05:
@@ -1615,7 +2060,16 @@ def plan_live_cvt_prediction(
             remaining,
             terminal_dock_enabled=False,
         )
-        planner = HybridAStarPlanner(vehicle, config, obstacle)
+        # The conservative LiDAR layer already failed every straight staging
+        # topology.  Remove its artificial 10 cm dilation and one outer raster
+        # shell for this final direct route.  The full vehicle rectangle, a
+        # 15 cm tracking margin, measured cells, and continuous collision
+        # checks remain active.
+        planner = HybridAStarPlanner(
+            vehicle,
+            config,
+            direct_fallback_obstacle,
+        )
         goal = vehicle.center_to_rear(float(candidate_center[0]), float(candidate_center[1]), float(yaw))
         result = planner.plan(start, goal, start_direction=start_direction)
         if not result.success:
@@ -1625,6 +2079,7 @@ def plan_live_cvt_prediction(
         # The direct fallback also uses its weighted result only as a topology
         # seed.  Never hand a coarse feasibility path to the controller.
         topology_result = result
+        direct_fallback_guided_refined = False
         refinement_remaining = remaining_budget_s()
         if refinement_remaining <= 0.10:
             failures.append(
@@ -1641,35 +2096,44 @@ def plan_live_cvt_prediction(
         refinement_planner = HybridAStarPlanner(
             vehicle,
             refinement_config,
-            obstacle,
+            direct_fallback_obstacle,
             guide_states=topology_result.states,
             guide_weight=4.0,
             guide_free_radius_m=0.80,
         )
         refined_result = refinement_planner.plan(start, goal, start_direction=start_direction)
         if not refined_result.success:
-            failures.append("direct fallback quality refinement: {}".format(refined_result.message))
-            continue
-        topology_score, _ = _candidate_quality(
-            topology_result,
-            np.asarray(topology_result.states, dtype=np.float64),
-            vehicle,
-            goal_offset,
-        )
-        refined_score, _ = _candidate_quality(
-            refined_result,
-            np.asarray(refined_result.states, dtype=np.float64),
-            vehicle,
-            goal_offset,
-        )
-        if refined_score > topology_score + 1e-6:
             failures.append(
-                "direct fallback quality refinement did not improve the topology path "
-                "({:.2f} > {:.2f})".format(refined_score, topology_score)
+                "direct fallback quality refinement: {}; retaining the "
+                "continuous collision-checked topology".format(
+                    refined_result.message
+                )
             )
-            continue
-        result = refined_result
-        config = refinement_config
+            result = topology_result
+        else:
+            topology_score, _ = _candidate_quality(
+                topology_result,
+                np.asarray(topology_result.states, dtype=np.float64),
+                vehicle,
+                goal_offset,
+            )
+            refined_score, _ = _candidate_quality(
+                refined_result,
+                np.asarray(refined_result.states, dtype=np.float64),
+                vehicle,
+                goal_offset,
+            )
+            if refined_score > topology_score + 1e-6:
+                failures.append(
+                    "direct fallback quality refinement did not improve the topology path "
+                    "({:.2f} > {:.2f}); accepting the validated guided path".format(
+                        refined_score,
+                        topology_score,
+                    )
+                )
+            result = refined_result
+            config = refinement_config
+            direct_fallback_guided_refined = True
         states = np.asarray(result.states, dtype=np.float64)
         trailing_reverse_m = _trailing_reverse_length(states)
         if int(states[-1, 3]) >= 0 or trailing_reverse_m + 1e-6 < MIN_REVERSE_PARK_TERMINAL_M:
@@ -1707,6 +2171,11 @@ def plan_live_cvt_prediction(
             "ok": True,
             "trackable": True,
             "planner_kind": "precise_hybrid_astar_selected_slot_fallback",
+            "search_profile": (
+                "selected_slot_direct_guided_physical_clearance"
+                if direct_fallback_guided_refined
+                else "selected_slot_direct_topology_physical_clearance"
+            ),
             "parking_mode": "reverse_only",
             "reference_point": "rear_axle",
             "message": "selected-slot direct fallback: {}".format(result.message),
@@ -1728,6 +2197,21 @@ def plan_live_cvt_prediction(
             "terminal_dock": fallback_info,
             "min_clearance_m": float(result.min_clearance_m),
             "tracking_safety_margin_m": float(vehicle.safety_margin),
+            "collision_policy": {
+                "approach": "exact_vehicle_on_filtered_lidar_cells",
+                "terminal": "exact_vehicle_on_filtered_lidar_cells",
+                "physical_vehicle_footprint_preserved": True,
+                "removed_lidar_dilation_m": float(
+                    (prediction.get("lidar_object_summary") or {}).get(
+                        "safety_margin_m",
+                        0.10,
+                    )
+                ),
+                "removed_outer_raster_shell_m": 0.10,
+                "direct_fallback_guided_refinement": bool(
+                    direct_fallback_guided_refined
+                ),
+            },
             "approach_side": approach_side,
             "target_range_m": float(target_range_m),
             "far_edge_route": bool(far_edge_route),
@@ -1744,6 +2228,63 @@ def plan_live_cvt_prediction(
             "elapsed_s": float(time.perf_counter() - started),
             "planning_budget_s": float(total_budget_s),
         }
+
+    # A fixed forward start is not complete in tight lots: some valid routes
+    # are reachable only when the first motion is reverse.  Retry that
+    # topology only after the full primary search fails, so common cases keep
+    # their original latency while failure recovery gains a second homotopy.
+    opposite_budget_s = remaining_hard_budget_s()
+    if (
+        compare_opposite_start
+        and start_pose is None
+        and not force_topology_first
+        and total_budget_s >= 10.0
+        and opposite_budget_s >= 0.50
+    ):
+        opposite = plan_live_cvt_prediction(
+            prediction,
+            vehicle_specs=vehicle_specs,
+            bev_cfg=bev_cfg,
+            # Failure recovery used to allocate up to twice the original
+            # budget after the primary search, turning a nominal 30 s click
+            # into a 90 s freeze.  Consume only time left before the original
+            # hard deadline.
+            max_time_s=opposite_budget_s,
+            start_direction=-int(start_direction),
+            target_slot=target,
+            forward_speed_kmh=forward_speed_kmh,
+            reverse_speed_kmh=reverse_speed_kmh,
+            terminal_speed_kmh=terminal_speed_kmh,
+            terminal_alignment_speed_kmh=terminal_alignment_speed_kmh,
+            initial_speed_kmh=initial_speed_kmh,
+            parking_boundary_polygon_xy=parking_boundary_polygon_xy,
+            start_pose=None,
+            force_topology_first=False,
+            compare_opposite_start=False,
+            goal_yaw_override_deg=goal_yaw_override_deg,
+        )
+        if opposite.get("trackable"):
+            opposite["dual_start_direction_selection"] = True
+            opposite["start_direction_candidates"] = [
+                {
+                    "start_direction": int(start_direction),
+                    "trackable": False,
+                    "failure": "primary topology exhausted",
+                },
+                {
+                    "start_direction": -int(start_direction),
+                    "trackable": True,
+                    "path_length_m": opposite.get("path_length_m"),
+                    "gear_switches": (
+                        opposite.get("path_quality") or {}
+                    ).get("gear_switches"),
+                },
+            ]
+            opposite["elapsed_s"] = float(
+                time.perf_counter() - started
+            )
+            opposite["planning_budget_s"] = float(total_budget_s)
+            return opposite
 
     detail = " | ".join(failures[-3:]) if failures else "planning time limit"
     failed = _failed(

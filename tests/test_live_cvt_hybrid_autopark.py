@@ -38,6 +38,7 @@ from lidar_static_bev import (  # noqa: E402
 )
 from live_cvt_hybrid_astar import obstacle_mask_from_prediction  # noqa: E402
 from live_cvt_hybrid_astar import plan_live_cvt_prediction  # noqa: E402
+from live_cvt_hybrid_astar import recovery_candidate_rank  # noqa: E402
 from live_cvt_hybrid_astar import _candidate_quality  # noqa: E402
 from live_cvt_hybrid_astar import _guided_quality_planner_config  # noqa: E402
 from live_cvt_hybrid_astar import _opposite_lateral_boundary_distance  # noqa: E402
@@ -49,8 +50,10 @@ from live_cvt_hybrid_astar import vehicle_config_from_live_specs  # noqa: E402
 from run_caa_grid_cvt_parking_inference import (  # noqa: E402
     _topdown_spawn_action,
     make_lidar_object_surface,
+    merge_current_lidar_into_path_prediction,
     semantic_lidar_actor_id_sets,
     set_semantic_lidar_enabled,
+    warp_bev_grid_to_path_origin,
 )
 from speed_trajectory import SpeedTrajectoryConfig, time_parameterize_trajectory  # noqa: E402
 
@@ -197,10 +200,10 @@ class TopdownClickSpawnTests(unittest.TestCase):
         ctrl = 8
         alt = 32
 
-        self.assertEqual(_topdown_spawn_action(0), "person")
+        self.assertEqual(_topdown_spawn_action(0), "moving_person")
         self.assertEqual(_topdown_spawn_action(shift), "vehicle")
         self.assertEqual(_topdown_spawn_action(ctrl), "remove")
-        self.assertEqual(_topdown_spawn_action(alt), "box")
+        self.assertEqual(_topdown_spawn_action(alt), "person")
         self.assertEqual(_topdown_spawn_action(shift | alt), "cone")
         self.assertEqual(_topdown_spawn_action(ctrl | alt), "plant")
 
@@ -491,6 +494,77 @@ class LiveCVTPlannerTests(unittest.TestCase):
         # of per-call allowances, is the actual global budget invariant.
         self.assertTrue(all(budget <= 4.0 + 1e-6 for budget in observed_budgets))
         self.assertAlmostEqual(planner.config.max_time_s, 4.0)
+
+    def test_terminal_staging_keeps_multicusp_fallback_and_selects_one_switch(self):
+        vehicle = vehicle_config_from_live_specs(model3_specs())
+        start = vehicle.center_to_rear(
+            vehicle.bbox_center_x,
+            vehicle.bbox_center_y,
+            0.0,
+        )
+        goal = vehicle.center_to_rear(
+            5.0,
+            -4.0,
+            math.pi / 2.0,
+        )
+        config = _wide_detour_planner_config(
+            4.0,
+            terminal_dock_enabled=True,
+        )
+        config.terminal_continue_after_gear_switches = 2
+        planner = HybridAStarPlanner(
+            vehicle,
+            config,
+            np.zeros((200, 200), dtype=np.uint8),
+        )
+        calls = []
+
+        def fake_plan(start_pose, approach_pose, start_direction=1):
+            del start_direction
+            calls.append(tuple(approach_pose))
+            ax, ay, ayaw = map(float, approach_pose)
+            if len(calls) == 1:
+                states = np.asarray(
+                    [
+                        [start_pose[0], start_pose[1], start_pose[2], 1.0, 0.0],
+                        [1.0, 0.0, 0.0, -1.0, 0.0],
+                        [2.0, 0.0, 0.0, 1.0, 0.0],
+                        [ax, ay, ayaw, -1.0, 0.0],
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                states = np.asarray(
+                    [
+                        [start_pose[0], start_pose[1], start_pose[2], 1.0, 0.0],
+                        [ax, ay, ayaw, -1.0, 0.0],
+                    ],
+                    dtype=np.float64,
+                )
+            return SimpleNamespace(
+                success=True,
+                message="synthetic success",
+                states=states,
+                expansions=1,
+                analytic_expansions=0,
+            )
+
+        planner.plan = fake_plan
+        result = planner.plan_with_terminal_dock(
+            start,
+            goal,
+            start_direction=1,
+        )
+
+        self.assertTrue(result.success, result.message)
+        self.assertGreaterEqual(len(calls), 2)
+        directions = np.asarray(result.states)[:, 3]
+        switches = int(np.count_nonzero(directions[1:] != directions[:-1]))
+        self.assertEqual(switches, 1)
+        self.assertEqual(
+            result.terminal_dock["selection_reason"],
+            "lowest-gear executable terminal topology",
+        )
 
     def test_wide_detour_profile_routes_around_blocking_wall(self):
         vehicle = vehicle_config_from_live_specs(model3_specs())
@@ -784,7 +858,12 @@ class HybridFollowerTests(unittest.TestCase):
         self.assertAlmostEqual(command["steer"], 0.0, places=7)
 
         final_actor_x = rear_x - 1.0 - float(specs["rear_axle_x"])
-        completed = follower.update(transform(x=final_actor_x), speed_kmh=0.0)
+        completed = None
+        for _ in range(int(follower.config.final_settle_ticks)):
+            completed = follower.update(
+                transform(x=final_actor_x),
+                speed_kmh=0.0,
+            )
         self.assertTrue(follower.completed)
         self.assertTrue(completed["hand_brake"])
         self.assertEqual(completed["brake"], 1.0)
@@ -812,10 +891,10 @@ class HybridFollowerTests(unittest.TestCase):
         self.assertGreater(command["throttle"], 0.0)
         self.assertIn("ALIGN", command["status"])
 
-    def test_final_yaw_completion_is_relaxed_but_stays_inside_benchmark_limit(self):
+    def test_precise_final_yaw_settles_before_completion(self):
         specs = model3_specs()
         rear_x = float(specs["rear_axle_x"])
-        final_yaw = math.radians(7.0)
+        final_yaw = math.radians(4.0)
         plan = {
             "trackable": True,
             "states": [
@@ -833,12 +912,47 @@ class HybridFollowerTests(unittest.TestCase):
             speed_kmh=0.0,
         )
 
+        self.assertFalse(follower.completed)
+        self.assertIn("settling", command["status"])
+        for _ in range(int(follower.config.final_settle_ticks) - 1):
+            command = follower.update(
+                transform(x=final_actor_x, yaw_deg=0.0),
+                speed_kmh=0.0,
+            )
         self.assertTrue(follower.completed)
         self.assertTrue(command["hand_brake"])
         self.assertLess(
             follower.config.final_yaw_tolerance_deg,
             10.0,
         )
+
+    def test_old_loose_completion_radius_no_longer_finishes_early(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        plan = {
+            "trackable": True,
+            "states": [
+                [rear_x, 0.0, 0.0, -1, 0.0],
+                [rear_x - 1.0, 0.0, 0.0, -1, 0.0],
+            ],
+            "target_slot": {
+                "polygon_xy": rectangle_polygon(
+                    (-1.0, 0.0),
+                    0.0,
+                    8.0,
+                    8.0,
+                )
+            },
+        }
+        follower = HybridPathFollower(specs)
+        follower.start(plan, transform())
+
+        command = follower.update(transform(x=-0.4), speed_kmh=0.0)
+
+        self.assertTrue(follower.active)
+        self.assertFalse(follower.completed)
+        self.assertEqual(follower.final_settle_count, 0)
+        self.assertFalse(command.get("hand_brake", False))
 
     def test_nearest_path_search_does_not_jump_to_distant_self_crossing(self):
         specs = model3_specs()
@@ -864,11 +978,61 @@ class HybridFollowerTests(unittest.TestCase):
         self.assertEqual(nearest, 0)
         self.assertEqual(follower.progress_index, 0)
 
+    def test_cusp_does_not_change_gear_before_heading_is_aligned(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        cusp_yaw = math.radians(20.0)
+        plan = {
+            "trackable": True,
+            "states": [
+                [rear_x, 0.0, 0.0, 1, 0.0],
+                [rear_x + 0.5, 0.0, cusp_yaw, 1, 0.0],
+                [rear_x, 0.0, cusp_yaw, -1, 0.0],
+            ],
+            "target_slot": {"polygon_xy": []},
+        }
+        follower = HybridPathFollower(specs)
+        follower.start(plan, transform())
+
+        command = follower.update(transform(x=0.5), speed_kmh=0.0)
+
+        self.assertEqual(follower.segment_index, 0)
+        self.assertFalse(command["reverse"])
+        self.assertNotIn("gear R", command["status"])
+
+    def test_cusp_alignment_reverses_steer_after_heading_overshoot(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        plan = {
+            "trackable": True,
+            "states": [
+                [rear_x, 0.0, 0.0, 1, math.radians(45.0)],
+                [rear_x + 0.5, 0.0, 0.0, 1, math.radians(45.0)],
+                [rear_x, 0.0, 0.0, -1, 0.0],
+            ],
+            "target_slot": {"polygon_xy": []},
+        }
+        follower = HybridPathFollower(specs)
+        follower.start(plan, transform())
+
+        yaw = math.radians(20.0)
+        desired_rear_x = rear_x + 0.5
+        current = transform(
+            x=desired_rear_x - math.cos(yaw) * rear_x,
+            y=-math.sin(yaw) * rear_x,
+            yaw_deg=20.0,
+        )
+        command = follower.update(current, speed_kmh=0.0)
+
+        self.assertEqual(follower.segment_index, 0)
+        self.assertIn("CUSP_ALIGN", command["status"])
+        self.assertLess(command["limited_bicycle_steer_deg"], 0.0)
+
 
     def test_follower_uses_generated_trajectory_speed_instead_of_legacy_base_speed(self):
         specs = model3_specs()
         rear_x = float(specs["rear_axle_x"])
-        states = [[rear_x + 0.1 * index, 0.0, 0.0, 1, 0.0] for index in range(20)]
+        states = [[rear_x + 0.25 * index, 0.0, 0.0, 1, 0.0] for index in range(20)]
         trajectory = [
             {"index": index, "target_speed_kmh": 0.0 if index in (0, 19) else 2.2, "time_s": 0.1 * index}
             for index in range(20)
@@ -887,6 +1051,35 @@ class HybridFollowerTests(unittest.TestCase):
 
         self.assertAlmostEqual(command["planned_speed_kmh"], 2.2, places=6)
         self.assertIn("v=0.0/2.2", command["status"])
+
+    def test_follower_does_not_accelerate_before_leaving_a_slow_curve(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        states = [
+            [rear_x + 0.1 * index, 0.0, 0.0, 1, 0.0]
+            for index in range(12)
+        ]
+        trajectory = [
+            {
+                "index": index,
+                "target_speed_kmh": 2.0 if index < 4 else 6.0,
+                "time_s": 0.1 * index,
+            }
+            for index in range(12)
+        ]
+        plan = {
+            "trackable": True,
+            "states": states,
+            "trajectory": trajectory,
+            "target_slot": {"polygon_xy": []},
+        }
+        follower = HybridPathFollower(specs)
+        follower.start(plan, transform())
+
+        command = follower.update(transform(), speed_kmh=0.0)
+
+        self.assertGreater(command["target_index"], command["nearest_index"])
+        self.assertAlmostEqual(command["planned_speed_kmh"], 2.0, places=6)
 
     def test_world_fixed_path_moves_in_current_ego_view(self):
         specs = model3_specs()
@@ -958,6 +1151,63 @@ class HybridFollowerTests(unittest.TestCase):
         self.assertAlmostEqual(pose[1], local_y, places=6)
         self.assertAlmostEqual(pose[2], math.radians(20.0), places=6)
 
+    def test_recovery_start_preserves_original_bev_origin(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        plan = {
+            "trackable": True,
+            "states": [
+                [rear_x, 0.0, 0.0, 1, 0.0],
+                [rear_x + 2.0, 0.0, 0.0, 1, 0.0],
+            ],
+            "target_slot": {"polygon_xy": []},
+        }
+        origin = transform(x=10.0, y=20.0, yaw_deg=30.0)
+        follower = HybridPathFollower(specs)
+        follower.start(plan, origin)
+        original_bev0 = tuple(follower.bev0_origin_pose)
+
+        recovery = dict(plan)
+        recovery["states"] = [
+            [rear_x + 1.0, 0.0, 0.0, -1, 0.0],
+            [rear_x, 0.0, 0.0, -1, 0.0],
+        ]
+        follower.start(
+            recovery,
+            transform(x=11.0, y=20.0, yaw_deg=30.0),
+            path_origin_pose=original_bev0,
+        )
+
+        self.assertEqual(tuple(follower.bev0_origin_pose), original_bev0)
+
+    def test_actor_center_guard_prevents_premature_completion(self):
+        specs = model3_specs()
+        rear_x = float(specs["rear_axle_x"])
+        final_yaw = math.radians(9.0)
+        plan = {
+            "trackable": True,
+            "states": [
+                [rear_x, 0.0, 0.0, -1, 0.0],
+                [rear_x, 0.44, final_yaw, -1, 0.0],
+            ],
+            "target_slot": {
+                "polygon_xy": rectangle_polygon(
+                    (0.0, 0.0),
+                    0.0,
+                    8.0,
+                    8.0,
+                )
+            },
+        }
+        follower = HybridPathFollower(specs)
+        follower.start(plan, transform())
+
+        command = follower.update(transform(), speed_kmh=0.0)
+
+        self.assertTrue(follower.active)
+        self.assertFalse(follower.completed)
+        self.assertFalse(command.get("hand_brake", False))
+
 
 class SpeedTrajectoryTests(unittest.TestCase):
     def test_speed_profile_respects_acceleration_cusps_terminal_cap_and_final_stop(self):
@@ -1000,8 +1250,98 @@ class SpeedTrajectoryTests(unittest.TestCase):
         )
 
 
+class OnlineRecoveryPlanningTests(unittest.TestCase):
+    def test_recovery_rank_prefers_trackable_safe_route_over_same_direction(self):
+        risky = {
+            "trackable": True,
+            "initial_start_direction": -1,
+            "search_profile": (
+                "physical_clearance_high_curvature_raster_safety"
+            ),
+            "trajectory_profile": {"duration_s": 10.0},
+            "path_quality": {"gear_switches": 2},
+            "path_quality_score": 20.0,
+        }
+        robust = {
+            "trackable": True,
+            "initial_start_direction": 1,
+            "search_profile": "reduced_steer_trackability",
+            "trajectory_profile": {"duration_s": 12.0},
+            "path_quality": {"gear_switches": 3},
+            "path_quality_score": 24.0,
+            "collision_policy": {"tracking_steer_utilization": 0.90},
+        }
+
+        self.assertLess(
+            recovery_candidate_rank(robust, previous_direction=-1),
+            recovery_candidate_rank(risky, previous_direction=-1),
+        )
+
+    def test_current_lidar_grid_warps_into_original_path_frame(self):
+        cfg = {
+            "bev_bounds": {
+                "x_min": -2.0,
+                "x_max": 2.0,
+                "y_min": -2.0,
+                "y_max": 2.0,
+            },
+            "bev_resolution": 0.1,
+        }
+        grid = np.zeros((40, 40), dtype=np.uint8)
+        # Current-ego cell centre is approximately (0.05 m, 0.05 m).
+        grid[19, 20] = 1
+
+        warped = warp_bev_grid_to_path_origin(
+            grid,
+            (1.0, 0.0, 0.0),
+            cfg,
+        )
+
+        self.assertEqual(int(warped[9, 20]), 1)
+        self.assertEqual(int(np.count_nonzero(warped)), 1)
+
+    def test_fresh_lidar_merge_preserves_vehicle_category(self):
+        cfg = {
+            "bev_bounds": {
+                "x_min": -2.0,
+                "x_max": 2.0,
+                "y_min": -2.0,
+                "y_max": 2.0,
+            },
+            "bev_resolution": 0.1,
+        }
+        occupancy = np.zeros((40, 40), dtype=np.uint8)
+        occupancy[19, 20] = 1
+        labels = np.zeros_like(occupancy)
+        labels[19, 20] = 2
+        lidar_layer = {
+            "occupancy": occupancy,
+            "safety_occupancy": occupancy,
+            "all_objects": {
+                "occupancy": occupancy,
+                "filtered_occupancy": occupancy,
+                "safety_occupancy": occupancy,
+                "category_labels": labels,
+            },
+        }
+
+        merged = merge_current_lidar_into_path_prediction(
+            {},
+            lidar_layer,
+            (1.0, 0.0, 0.0),
+            cfg,
+        )
+
+        self.assertTrue(merged["fresh_lidar_replan"])
+        self.assertGreater(merged["fresh_lidar_added_cells"], 0)
+        self.assertEqual(
+            int(merged["lidar_object_category_labels"][9, 20]),
+            2,
+        )
+
+
 class LidarStaticObstacleTests(unittest.TestCase):
-    def test_all_lidar_categories_render_with_one_orange_color(self):
+    def test_only_lidar_pedestrian_category_renders(self):
         labels = np.asarray(
             [
                 [1, 2],
@@ -1014,8 +1354,9 @@ class LidarStaticObstacleTests(unittest.TestCase):
             pygame.surfarray.array3d(surface),
             (1, 0, 2),
         )
-        expected = np.asarray([255, 165, 40], dtype=np.uint8)
-        self.assertTrue(np.all(rgb == expected))
+        expected = np.zeros((2, 2, 3), dtype=np.uint8)
+        expected[1, 0] = np.asarray([255, 70, 210], dtype=np.uint8)
+        self.assertTrue(np.array_equal(rgb, expected))
 
     def test_environment_vehicle_recovers_real_points_for_visualization_only(self):
         cfg = {

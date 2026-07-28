@@ -41,20 +41,33 @@ def _world_to_local(point, origin):
 class FollowerConfig:
     forward_speed_kmh: float = 7.5
     reverse_speed_kmh: float = 5.0
-    terminal_speed_kmh: float = 2.0
-    terminal_alignment_speed_kmh: float = 1.4
-    terminal_approach_distance_m: float = 1.25
-    terminal_lookahead_m: float = 0.45
+    terminal_speed_kmh: float = 2.8
+    terminal_alignment_speed_kmh: float = 2.2
+    terminal_approach_distance_m: float = 3.00
+    terminal_lookahead_m: float = 0.35
     lookahead_min_m: float = 0.65
     lookahead_max_m: float = 1.35
     nearest_search_forward_m: float = 2.0
     nearest_search_backward_points: int = 3
     cusp_position_tolerance_m: float = 0.38
-    # Stop comfortably inside the public benchmark contract (0.6/1.0 m and
-    # 10 deg) without spending several seconds chasing sub-degree alignment.
+    cusp_yaw_tolerance_deg: float = 12.0
+    # Execution no longer has a wall-clock parking timeout, so do not trade
+    # final-pose quality for an early benchmark completion.  Require the rear
+    # axle and CARLA actor origin to settle close to the planned slot-centre
+    # pose before engaging the hand brake.
     final_position_tolerance_m: float = 0.30
-    final_yaw_tolerance_deg: float = 7.5
+    final_lateral_tolerance_m: float = 0.24
+    final_longitudinal_tolerance_m: float = 0.30
+    final_actor_lateral_tolerance_m: float = 0.28
+    final_actor_longitudinal_tolerance_m: float = 0.38
+    final_yaw_tolerance_deg: float = 5.0
+    final_settle_ticks: int = 8
     max_path_deviation_m: float = 1.35
+    deviation_slowdown_start_m: float = 0.22
+    deviation_slowdown_gain: float = 2.0
+    deviation_min_speed_factor: float = 0.45
+    minimum_tracking_speed_kmh: float = 1.15
+    terminal_minimum_speed_kmh: float = 0.95
     gear_hold_ticks: int = 4
     tracking_frame: str = "rolling_bev"
 
@@ -72,8 +85,12 @@ class HybridPathFollower:
         self.segment_index = 0
         self.progress_index = 0
         self.gear_hold_ticks = 0
+        self.final_settle_count = 0
         self.active_cusp_position_tolerance_m = float(
             self.config.cusp_position_tolerance_m
+        )
+        self.active_cusp_yaw_tolerance_deg = float(
+            self.config.cusp_yaw_tolerance_deg
         )
         self.active_gear_hold_ticks = int(self.config.gear_hold_ticks)
         self.active = False
@@ -161,11 +178,17 @@ class HybridPathFollower:
         yaw = wrap_pi(current[2] - self.bev0_origin_pose[2])
         return float(x), float(y), float(yaw)
 
-    def start(self, plan, vehicle_transform):
+    def start(self, plan, vehicle_transform, path_origin_pose=None):
         states = list((plan or {}).get("states") or [])
         if not bool((plan or {}).get("trackable")) or len(states) < 2:
             raise ValueError("only a trackable Hybrid A* plan can be followed")
-        self.bev0_origin_pose = _pose_from_transform(vehicle_transform)
+        self.bev0_origin_pose = (
+            _pose_from_transform(vehicle_transform)
+            if path_origin_pose is None
+            else tuple(float(value) for value in path_origin_pose)
+            if isinstance(path_origin_pose, (tuple, list))
+            else _pose_from_transform(path_origin_pose)
+        )
         self.bev0_states = []
         trajectory = list((plan or {}).get("trajectory") or [])
         for index, state in enumerate(states):
@@ -197,29 +220,37 @@ class HybridPathFollower:
         self.segment_index = 0
         self.progress_index = int(self.segments[0]["start"])
         self.gear_hold_ticks = 0
-        guarded_multi_cusp = bool(
-            ((plan or {}).get("collision_policy") or {}).get(
-                "parking_center_polygon_guard",
-                False,
+        gear_switches = int(
+            ((plan or {}).get("path_quality") or {}).get(
+                "gear_switches",
+                0,
             )
-            and int(
-                ((plan or {}).get("path_quality") or {}).get(
-                    "gear_switches",
-                    0,
-                )
-            )
-            >= 3
+        )
+        guarded_multi_cusp = bool(gear_switches >= 2)
+        online_recovery = bool(
+            (((plan or {}).get("collision_policy") or {}).get(
+                "online_recovery"
+            ))
         )
         self.active_cusp_position_tolerance_m = (
-            0.62
+            0.95
+            if guarded_multi_cusp and online_recovery
+            else 0.55
             if guarded_multi_cusp
             else float(self.config.cusp_position_tolerance_m)
+        )
+        self.active_cusp_yaw_tolerance_deg = (
+            15.5
+            if gear_switches >= 3 and online_recovery
+            else float(self.config.cusp_yaw_tolerance_deg)
         )
         self.active_gear_hold_ticks = (
             2
             if guarded_multi_cusp
             else int(self.config.gear_hold_ticks)
         )
+        self.gear_hold_ticks = 0
+        self.final_settle_count = 0
         self.active = True
         self.completed = False
         self.aborted = False
@@ -230,6 +261,7 @@ class HybridPathFollower:
         self.active = False
         self.completed = False
         self.aborted = True
+        self.final_settle_count = 0
         self.message = str(reason)
 
     def clear(self, reason="manual mode"):
@@ -245,8 +277,12 @@ class HybridPathFollower:
         self.segments = []
         self.segment_index = 0
         self.progress_index = 0
+        self.final_settle_count = 0
         self.active_cusp_position_tolerance_m = float(
             self.config.cusp_position_tolerance_m
+        )
+        self.active_cusp_yaw_tolerance_deg = float(
+            self.config.cusp_yaw_tolerance_deg
         )
         self.active_gear_hold_ticks = int(self.config.gear_hold_ticks)
 
@@ -331,6 +367,23 @@ class HybridPathFollower:
             "status": str(message),
         }
 
+    @staticmethod
+    def _point_in_polygon(point, polygon):
+        if len(polygon) < 3:
+            return True
+        x, y = float(point[0]), float(point[1])
+        inside = False
+        previous = polygon[-1]
+        for current in polygon:
+            x0, y0 = float(previous[0]), float(previous[1])
+            x1, y1 = float(current[0]), float(current[1])
+            if (y0 > y) != (y1 > y):
+                crossing_x = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+                if x < crossing_x:
+                    inside = not inside
+            previous = current
+        return bool(inside)
+
     def update(self, vehicle_transform, speed_kmh, dt=0.05):
         del dt
         if self.completed:
@@ -358,11 +411,16 @@ class HybridPathFollower:
 
         segment_end = states[int(segment["end"])]
         end_distance = math.hypot(float(segment_end[0]) - rear[0], float(segment_end[1]) - rear[1])
+        end_yaw_error_deg = abs(
+            math.degrees(wrap_pi(float(segment_end[2]) - rear[2]))
+        )
         last_segment = self.segment_index == len(self.segments) - 1
         if (
             not last_segment
             and end_distance
             <= float(self.active_cusp_position_tolerance_m)
+            and end_yaw_error_deg
+            <= float(self.active_cusp_yaw_tolerance_deg)
         ):
             next_direction = int(self.segments[self.segment_index + 1]["direction"])
             if float(speed_kmh) > 0.35:
@@ -383,21 +441,125 @@ class HybridPathFollower:
 
         final = states[-1]
         final_distance = math.hypot(float(final[0]) - rear[0], float(final[1]) - rear[1])
-        final_yaw_error = abs(math.degrees(wrap_pi(float(final[2]) - rear[2])))
+        final_heading_error = wrap_pi(float(final[2]) - rear[2])
+        final_yaw_error = abs(math.degrees(final_heading_error))
         remaining = self._remaining_distance(nearest, int(segment["end"]), states)
-        final_progress_ready = remaining <= max(0.45, float(self.config.final_position_tolerance_m))
-        final_position_ready = final_distance <= float(self.config.final_position_tolerance_m)
+        target_polygon = self._current_bev_target(vehicle_transform)
+        completion_tolerance_m = (
+            float(self.config.final_position_tolerance_m)
+            if len(target_polygon) >= 3
+            else min(0.30, float(self.config.final_position_tolerance_m))
+        )
+        final_progress_ready = remaining <= max(0.45, completion_tolerance_m)
+        final_position_ready = final_distance <= completion_tolerance_m
         final_yaw_ready = final_yaw_error <= float(self.config.final_yaw_tolerance_deg)
-        if last_segment and final_progress_ready and final_position_ready and final_yaw_ready:
+        final_dx = float(final[0]) - rear[0]
+        final_dy = float(final[1]) - rear[1]
+        final_c = math.cos(float(final[2]))
+        final_s = math.sin(float(final[2]))
+        final_longitudinal_error = abs(
+            final_c * final_dx + final_s * final_dy
+        )
+        final_lateral_error = abs(
+            -final_s * final_dx + final_c * final_dy
+        )
+        final_axis_ready = (
+            final_lateral_error
+            <= float(self.config.final_lateral_tolerance_m)
+            and final_longitudinal_error
+            <= float(self.config.final_longitudinal_tolerance_m)
+        )
+        # The planner tracks the rear axle, while the public benchmark scores
+        # the CARLA actor origin.  At an allowed non-zero yaw error the
+        # rear-axle offset contributes up to about 0.2 m of actor lateral
+        # error, so validate that reference explicitly before stopping.
+        rear_axle_x = float(
+            self.specs.get("rear_axle_x", -1.386417)
+        )
+        rear_axle_y = float(
+            self.specs.get("rear_axle_y", 0.000002)
+        )
+        goal_actor_x = float(final[0]) - (
+            final_c * rear_axle_x - final_s * rear_axle_y
+        )
+        goal_actor_y = float(final[1]) - (
+            final_s * rear_axle_x + final_c * rear_axle_y
+        )
+        final_actor_longitudinal_error = abs(
+            final_c * goal_actor_x + final_s * goal_actor_y
+        )
+        final_actor_lateral_error = abs(
+            -final_s * goal_actor_x + final_c * goal_actor_y
+        )
+        final_actor_axis_ready = (
+            final_actor_lateral_error
+            <= float(self.config.final_actor_lateral_tolerance_m)
+            and final_actor_longitudinal_error
+            <= float(self.config.final_actor_longitudinal_tolerance_m)
+        )
+        actor_center = (
+            float(self.specs.get("bbox_center_x", 0.0)),
+            float(self.specs.get("bbox_center_y", 0.0)),
+        )
+        final_slot_ready = self._point_in_polygon(
+            actor_center,
+            target_polygon,
+        )
+        final_pose_ready = bool(
+            last_segment
+            and final_progress_ready
+            and final_position_ready
+            and final_yaw_ready
+            and final_axis_ready
+            and final_actor_axis_ready
+            and final_slot_ready
+        )
+        if final_pose_ready:
             if float(speed_kmh) <= 0.35:
+                self.final_settle_count += 1
+                required_settle_ticks = max(
+                    1,
+                    int(self.config.final_settle_ticks),
+                )
+                if self.final_settle_count < required_settle_ticks:
+                    self.message = (
+                        "final pose settling {}/{} pos={:.2f}m yaw={:.1f}deg"
+                    ).format(
+                        self.final_settle_count,
+                        required_settle_ticks,
+                        final_distance,
+                        final_yaw_error,
+                    )
+                    return self._stop_control(direction < 0, self.message)
                 self.active = False
                 self.completed = True
-                self.message = "AUTO PARK COMPLETE pos={:.2f}m yaw={:.1f}deg".format(final_distance, final_yaw_error)
+                self.message = (
+                    "AUTO PARK COMPLETE settled={} pos={:.2f}m yaw={:.1f}deg"
+                ).format(
+                    required_settle_ticks,
+                    final_distance,
+                    final_yaw_error,
+                )
                 return self._stop_control(direction < 0, self.message, hand_brake=True)
+            self.final_settle_count = 0
             self.message = "final pose reached; braking pos={:.2f}m yaw={:.1f}deg".format(final_distance, final_yaw_error)
             return self._stop_control(direction < 0, self.message)
+        self.final_settle_count = 0
 
         terminal_zone = last_segment and remaining <= float(self.config.terminal_approach_distance_m)
+        cusp_alignment_zone = bool(
+            not last_segment and remaining <= 0.80
+        )
+        collision_policy = (
+            (self.source_plan or {}).get("collision_policy") or {}
+        )
+        online_recovery = bool(collision_policy.get("online_recovery"))
+        recovery_gear_switches = int(
+            ((self.source_plan or {}).get("path_quality") or {}).get(
+                "gear_switches",
+                0,
+            )
+        )
         lookahead = clamp(
             float(self.config.lookahead_min_m) + 0.07 * float(speed_kmh),
             float(self.config.lookahead_min_m),
@@ -405,6 +567,8 @@ class HybridPathFollower:
         )
         if terminal_zone:
             lookahead = min(lookahead, float(self.config.terminal_lookahead_m))
+        elif cusp_alignment_zone:
+            lookahead = min(lookahead, 0.35)
         target_index = self._lookahead_index(nearest, segment, lookahead, states)
         target = states[target_index]
         local_x, local_y = _world_to_local(target[:2], rear)
@@ -412,11 +576,44 @@ class HybridPathFollower:
         pursuit = math.atan2(2.0 * self.wheel_base * local_y, distance_sq)
         heading_error = wrap_pi(float(target[2]) - rear[2])
         planned_steer = float(target[4]) if len(target) >= 5 else 0.0
+        if terminal_zone:
+            # Enter the straight docking corridor aligned.  Position-only
+            # pursuit can otherwise reach the staging point with a large yaw
+            # error that a straight reverse segment cannot remove.
+            pursuit_gain = 0.36
+            planned_steer_gain = 0.30
+            heading_gain = 2.40
+        elif cusp_alignment_zone:
+            # At a direction-change endpoint, position-only pursuit can keep
+            # steering around the old arc even after the heading error changes
+            # sign.  That spirals around the cusp and never satisfies the gear
+            # transition gate.  Make heading alignment dominant in the final
+            # 0.8 m while retaining a small positional/feed-forward term.
+            pursuit_gain = 0.30
+            planned_steer_gain = 0.08
+            heading_gain = 2.20
+        else:
+            pursuit_gain = 0.72
+            planned_steer_gain = 0.18
+            heading_gain = 0.38
         desired_bicycle_steer = (
-            0.72 * pursuit
-            + 0.18 * planned_steer
-            + 0.38 * float(direction) * heading_error
+            pursuit_gain * pursuit
+            + planned_steer_gain * planned_steer
+            + heading_gain * float(direction) * heading_error
         )
+        if terminal_zone and online_recovery:
+            # The local path tangent can briefly point away from the final
+            # slot heading at the beginning of a tight docking arc.  Waiting
+            # until the final look-ahead point appears caused a late steering
+            # reversal and left 12--16 degrees of yaw error at the endpoint.
+            # Blend the signed goal heading throughout the last 3 m of an
+            # online recovery path so the vehicle reaches the endpoint already
+            # aligned instead of driving past it to manufacture additional
+            # yaw.  Nominal paths retain their planned tangent tracking; this
+            # correction can otherwise sacrifice straight insertion distance.
+            desired_bicycle_steer += (
+                1.30 * float(direction) * final_heading_error
+            )
         bicycle_steer = clamp(
             desired_bicycle_steer,
             -self.max_bicycle_steer,
@@ -427,15 +624,60 @@ class HybridPathFollower:
         carla_steer = self._carla_steer(bicycle_steer, speed_kmh)
 
         has_planned_speed = len(target) >= 6
-        target_speed = (
-            abs(float(target[5]))
-            if has_planned_speed
-            else float(self.config.forward_speed_kmh if direction > 0 else self.config.reverse_speed_kmh)
-        )
+        if has_planned_speed:
+            # The look-ahead point is used for steering, but its speed may be
+            # on the straight immediately after a full-lock curve.  Taking
+            # that faster value made CARLA accelerate before the rear axle had
+            # left the curve.  Preserve the most restrictive speed between
+            # the measured progress and steering target instead.
+            speed_begin = min(
+                int(target_index),
+                int(nearest) + 1,
+            )
+            target_speed = min(
+                abs(float(states[index][5]))
+                for index in range(speed_begin, int(target_index) + 1)
+            )
+        else:
+            target_speed = float(
+                self.config.forward_speed_kmh
+                if direction > 0
+                else self.config.reverse_speed_kmh
+            )
         software_limit = float(
             self.specs.get("forward_speed_limit_kmh" if direction > 0 else "reverse_speed_limit_kmh", 12.0 if direction > 0 else 10.0)
         )
         target_speed = min(target_speed, software_limit)
+        steer_utilization = collision_policy.get(
+            "tracking_steer_utilization"
+        )
+        has_steering_feedback_reserve = bool(
+            steer_utilization is not None
+            and float(steer_utilization) <= 0.92
+        )
+        deviation_min_speed_factor = (
+            max(
+                float(self.config.deviation_min_speed_factor),
+                0.62,
+            )
+            if online_recovery and has_steering_feedback_reserve
+            else float(self.config.deviation_min_speed_factor)
+        )
+        if (
+            direction < 0
+            and path_error
+            > float(self.config.deviation_slowdown_start_m)
+        ):
+            target_speed *= clamp(
+                1.0
+                - float(self.config.deviation_slowdown_gain)
+                * (
+                    path_error
+                    - float(self.config.deviation_slowdown_start_m)
+                ),
+                deviation_min_speed_factor,
+                1.0,
+            )
         if not has_planned_speed:
             steer_ratio = abs(bicycle_steer) / max(1e-6, self.max_bicycle_steer)
             target_speed /= 1.0 + 1.6 * steer_ratio
@@ -443,16 +685,140 @@ class HybridPathFollower:
             target_speed = min(target_speed, float(self.config.terminal_speed_kmh))
             if not final_yaw_ready:
                 target_speed = min(target_speed, float(self.config.terminal_alignment_speed_kmh))
-        target_speed = max(0.8, target_speed)
+        minimum_speed_kmh = (
+            float(
+                self.config.terminal_minimum_speed_kmh
+                if terminal_zone
+                else self.config.minimum_tracking_speed_kmh
+            )
+            if has_steering_feedback_reserve and not cusp_alignment_zone
+            else 1.0
+            if (
+                online_recovery
+                and cusp_alignment_zone
+                and recovery_gear_switches >= 3
+            )
+            else 0.8
+        )
+        target_speed = max(minimum_speed_kmh, target_speed)
 
         speed_error = target_speed - float(speed_kmh)
         if speed_error < -0.25:
             throttle = 0.0
-            brake = clamp(0.14 + 0.12 * (-speed_error), 0.0, 0.65)
+            if (
+                online_recovery
+                and last_segment
+                and not cusp_alignment_zone
+                and (
+                    terminal_zone
+                    or recovery_gear_switches >= 3
+                )
+                and float(speed_kmh) <= 3.2
+                and (
+                    remaining > max(1.05, completion_tolerance_m)
+                    or (
+                        terminal_zone
+                        and remaining > 0.20
+                        and float(speed_kmh) <= 1.6
+                    )
+                )
+            ):
+                # CARLA's low-speed service brake stops the Model 3 in one
+                # 50 ms tick and creates an expensive stop/start cycle.  Coast
+                # only while more than a full completion radius remains.  The
+                # The final metre normally retains braking.  Below 1.6 km/h,
+                # continue coasting to the last 20 cm so CARLA cannot alternate
+                # a one-tick stop with a restart before the scored pose is
+                # reached.  The endpoint and every higher-speed approach keep
+                # normal braking, preventing unrestricted-coast overruns.
+                brake = 0.0
+            else:
+                brake = clamp(
+                    0.14 + 0.12 * (-speed_error),
+                    0.0,
+                    0.65,
+                )
         else:
-            throttle = clamp(0.12 + 0.11 * speed_error, 0.0, 0.55)
+            # The 1.8-ton Model 3 followed only 53--71% of the already
+            # curvature-limited trajectory speed with the legacy 0.12
+            # feed-forward.  Track the collision-aware speed profile more
+            # closely without raising any of its geometric speed limits.
+            source_quality = (
+                (self.source_plan or {}).get("path_quality") or {}
+            )
+            multi_cusp_route = bool(
+                int(source_quality.get("gear_switches", 0)) >= 3
+            )
+            pathological_topology = bool(
+                multi_cusp_route
+                and float(
+                    source_quality.get(
+                        "max_same_gear_steer_jump_deg",
+                        0.0,
+                    )
+                )
+                > 100.0
+            )
+            time_critical_selection = bool(
+                ((self.source_plan or {}).get("collision_policy") or {}).get(
+                    "time_critical_route",
+                    False,
+                )
+            )
+            # Multi-cusp routes spend several seconds accelerating again from
+            # zero.  Their generated speed profile is already curvature and
+            # steering limited, so close the low-speed actuator gap for the
+            # entire class instead of only the pathological steer-jump subset.
+            # This changes actuator tracking, not the collision-aware speed
+            # limit.  Ordinary one/two-cusp paths keep conservative gains.
+            time_critical_route = bool(
+                multi_cusp_route
+                or pathological_topology
+                or time_critical_selection
+            )
+            if direction > 0:
+                throttle_feed_forward = 0.34 if time_critical_route else 0.28
+                throttle_gain = 0.22 if time_critical_route else 0.19
+                throttle_limit = 0.80 if time_critical_route else 0.72
+            else:
+                throttle_feed_forward = 0.28 if time_critical_route else 0.22
+                throttle_gain = 0.20 if time_critical_route else 0.16
+                throttle_limit = 0.72 if time_critical_route else 0.65
+            tracking_factor = (
+                clamp(
+                    1.0 - 1.40 * max(0.0, path_error - 0.12),
+                    0.45,
+                    1.0,
+                )
+                if direction > 0
+                else 1.0
+            )
+            throttle = tracking_factor * clamp(
+                throttle_feed_forward + throttle_gain * speed_error,
+                0.0,
+                throttle_limit,
+            )
+            if (
+                online_recovery
+                and terminal_zone
+                and target_speed <= 1.10
+            ):
+                # A 0.28 feed-forward command accelerates CARLA's Model 3 from
+                # standstill to nearly 2 km/h before the next measured update,
+                # causing a stop/restart limit cycle around a 0.8 km/h docking
+                # target.  Keep enough torque to roll continuously without
+                # overshooting into another service-brake stop.
+                throttle = min(throttle, 0.18)
             brake = 0.0
-        phase = "ALIGN" if terminal_zone and not final_yaw_ready else ("INSERT" if terminal_zone else "TRACK")
+        phase = (
+            "ALIGN"
+            if terminal_zone and not final_yaw_ready
+            else "INSERT"
+            if terminal_zone
+            else "CUSP_ALIGN"
+            if cusp_alignment_zone
+            else "TRACK"
+        )
         self.message = "AUTO-BEV {} {} seg={}/{} idx={}/{} err={:.2f}m yaw={:.1f}deg v={:.1f}/{:.1f}".format(
             "R" if direction < 0 else "D",
             phase,
@@ -475,6 +841,9 @@ class HybridPathFollower:
             "phase": phase,
             "path_error_m": float(path_error),
             "heading_error_deg": math.degrees(float(heading_error)),
+            "final_heading_error_deg": math.degrees(
+                float(final_heading_error)
+            ),
             "final_yaw_error_deg": float(final_yaw_error),
             "nearest_index": int(nearest),
             "target_index": int(target_index),

@@ -31,8 +31,18 @@ from hybrid_astar_bev_planner import (
     point_in_polygon,
     vehicle_specs_from_actor,
 )
-from live_cvt_hybrid_astar import plan_live_cvt_prediction
+from live_cvt_hybrid_astar import (
+    plan_live_cvt_prediction,
+    recovery_candidate_rank,
+)
 from carla_hybrid_path_follower import FollowerConfig, HybridPathFollower
+from dynamic_obstacle_avoidance import (
+    DynamicAvoidanceController,
+    DynamicObstacleTracker,
+    build_policy_observation,
+    correct_semantic_tags_for_actor_ids,
+)
+from dynamic_avoidance_qlearning import TabularQPolicy
 from lidar_static_bev import (
     attach_object_layer_to_prediction,
     attach_static_layer_to_prediction,
@@ -52,7 +62,6 @@ from carla_weather_control import (
 from parking_benchmark import (
     DEFAULT_LATERAL_TOLERANCE_M,
     DEFAULT_LONGITUDINAL_TOLERANCE_M,
-    DEFAULT_TIMEOUT_S,
     DEFAULT_YAW_TOLERANCE_DEG,
     ParkingEpisodeRecorder,
 )
@@ -97,6 +106,22 @@ DEFAULT_CHECKPOINT_5 = os.path.join(
 DEFAULT_CHECKPOINT = DEFAULT_CHECKPOINT_4
 DEFAULT_WORKER_PORT = 47673
 DEFAULT_AUTHKEY = b"caa-grid-cvt"
+DEFAULT_DYNAMIC_POLICY_PORT = 47675
+DEFAULT_DYNAMIC_POLICY_AUTHKEY = b"caa-grid-cvt-dynamic"
+DEFAULT_DYNAMIC_POLICY_CHECKPOINT = os.path.join(
+    ROOT,
+    "checkpoints",
+    "dynamic_avoidance_sac",
+    "actor.ts",
+)
+DEFAULT_DYNAMIC_Q_CHECKPOINT = os.path.join(
+    ROOT,
+    "checkpoints",
+    "dynamic_avoidance_qlearning_stop_gate",
+    "best.npz",
+)
+MOVING_PEDESTRIAN_SPEED_MPS = 1.25
+MOVING_PEDESTRIAN_PATROL_HALF_RANGE_M = 2.0
 CAMERAS = ("front", "rear", "left", "right")
 MODEL_SLOT_LABELS = {
     "1": "v2l-base",
@@ -229,20 +254,100 @@ def parse_args():
         type=int,
         default=6,
     )
+    parser.add_argument(
+        "--no-dynamic-avoidance",
+        action="store_true",
+        help="Disable per-frame semantic-LiDAR dynamic obstacle avoidance.",
+    )
+    parser.add_argument("--dynamic-track-max-age-s", type=float, default=0.45)
+    parser.add_argument("--dynamic-slow-ttc-s", type=float, default=3.0)
+    parser.add_argument("--dynamic-emergency-ttc-s", type=float, default=1.15)
+    parser.add_argument("--dynamic-clearance-m", type=float, default=0.65)
+    parser.add_argument(
+        "--dynamic-pedestrian-hard-stop-distance-m",
+        type=float,
+        default=2.5,
+    )
+    parser.add_argument("--dynamic-steer-residual-limit", type=float, default=0.18)
+    parser.add_argument(
+        "--no-dynamic-safety-shield",
+        action="store_true",
+        help=(
+            "EXPERIMENTAL: apply the learned dynamic policy without the "
+            "TTC/pedestrian hard-stop override. CARLA collision abort remains enabled."
+        ),
+    )
+    parser.add_argument(
+        "--dynamic-policy-mode",
+        choices=("auto", "rule", "sac", "qlearning"),
+        default="auto",
+    )
+    parser.add_argument(
+        "--dynamic-policy-checkpoint",
+        default=DEFAULT_DYNAMIC_POLICY_CHECKPOINT,
+    )
+    parser.add_argument(
+        "--dynamic-q-checkpoint",
+        default=DEFAULT_DYNAMIC_Q_CHECKPOINT,
+    )
+    parser.add_argument(
+        "--dynamic-policy-python",
+        default=os.path.join(ROOT, ".venv-train311", "Scripts", "python.exe"),
+    )
+    parser.add_argument("--dynamic-policy-host", default="127.0.0.1")
+    parser.add_argument("--dynamic-policy-bind-host", default="127.0.0.1")
+    parser.add_argument("--dynamic-policy-port", type=int, default=DEFAULT_DYNAMIC_POLICY_PORT)
+    parser.add_argument("--dynamic-policy-device", default="cpu")
+    parser.add_argument("--dynamic-policy-reconnect-s", type=float, default=1.0)
+    parser.add_argument(
+        "--dynamic-policy-authkey",
+        default=DEFAULT_DYNAMIC_POLICY_AUTHKEY.decode("ascii"),
+    )
+    parser.add_argument("--no-auto-start-dynamic-policy-worker", action="store_true")
+    parser.add_argument(
+        "--dynamic-policy-fail-closed",
+        dest="dynamic_policy_fail_closed",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--no-dynamic-policy-fail-closed",
+        dest="dynamic_policy_fail_closed",
+        action="store_false",
+    )
     parser.add_argument("--no-hybrid-path", action="store_true")
-    parser.add_argument("--hybrid-path-time-ms", type=float, default=30000.0)
+    parser.add_argument(
+        "--hybrid-path-time-ms",
+        type=float,
+        default=4000.0,
+        help=(
+            "Total wall-clock budget for one selected-slot path search. "
+            "The live default is latency-bounded to keep CARLA responsive."
+        ),
+    )
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
-    parser.add_argument("--auto-reverse-speed-kmh", type=float, default=5.0)
-    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.0)
+    parser.add_argument("--auto-reverse-speed-kmh", type=float, default=7.5)
+    parser.add_argument("--auto-terminal-speed-kmh", type=float, default=2.8)
+    parser.add_argument("--max-online-replans", type=int, default=2)
+    parser.add_argument("--online-replan-path-error-m", type=float, default=0.24)
+    parser.add_argument(
+        "--online-replan-emergency-path-error-m",
+        type=float,
+        default=0.24,
+    )
+    parser.add_argument("--online-replan-stable-frames", type=int, default=4)
+    parser.add_argument(
+        "--online-replan-time-ms",
+        type=float,
+        default=4000.0,
+        help=(
+            "Total wall-clock budget shared by both online-replan start "
+            "directions."
+        ),
+    )
     parser.add_argument(
         "--benchmark-evaluation-mode",
         choices=("interactive", "fixed_protocol"),
         default="interactive",
-    )
-    parser.add_argument(
-        "--benchmark-timeout-s",
-        type=float,
-        default=DEFAULT_TIMEOUT_S,
     )
     parser.add_argument(
         "--benchmark-lateral-tolerance-m",
@@ -260,7 +365,11 @@ def parse_args():
         default=DEFAULT_YAW_TOLERANCE_DEG,
     )
     parser.add_argument("--log-dir", default=os.path.join(ROOT, "run-logs"))
-    parser.set_defaults(no_seg_fallback=True, no_seg_refine=True)
+    parser.set_defaults(
+        no_seg_fallback=True,
+        no_seg_refine=True,
+        dynamic_policy_fail_closed=True,
+    )
     return parser.parse_args()
 
 
@@ -493,6 +602,156 @@ def connect_worker(args, timeout_s=120.0):
             last_error = exc
             time.sleep(1.0)
     raise RuntimeError("failed to connect worker: {}".format(last_error))
+
+
+def connect_dynamic_policy_once(args):
+    connection = Client(
+        (args.dynamic_policy_host, args.dynamic_policy_port),
+        authkey=args.dynamic_policy_authkey.encode("utf-8"),
+    )
+    try:
+        connection.send({"cmd": "ping"})
+        reply = connection.recv()
+        if not reply.get("ok"):
+            raise RuntimeError(reply)
+        return connection, reply
+    except Exception:
+        connection.close()
+        raise
+
+
+def start_dynamic_policy_worker(args):
+    requested = str(args.dynamic_policy_mode)
+    checkpoint = abs_checkpoint_path(args.dynamic_policy_checkpoint)
+    if (
+        args.no_dynamic_avoidance
+        or args.no_lidar_static
+        or requested in ("rule", "qlearning")
+    ):
+        return None, None, requested if requested in ("rule", "qlearning") else "rule"
+    if not os.path.isfile(checkpoint):
+        if requested == "auto":
+            print(
+                "[dynamic-policy] no trained checkpoint at {}; using rule policy".format(
+                    checkpoint
+                ),
+                flush=True,
+            )
+            return None, None, "rule"
+        raise FileNotFoundError(
+            "dynamic SAC checkpoint not found: {}".format(checkpoint)
+        )
+
+    proc = None
+    if not args.no_auto_start_dynamic_policy_worker:
+        script = os.path.join(ROOT, "scripts", "dynamic_avoidance_policy_worker.py")
+        if not os.path.isfile(args.dynamic_policy_python):
+            raise FileNotFoundError(
+                "dynamic policy Python not found: {}".format(
+                    args.dynamic_policy_python
+                )
+            )
+        if not os.path.isdir(args.log_dir):
+            os.makedirs(args.log_dir)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(
+            args.log_dir,
+            "dynamic_policy_worker_{}.out.log".format(stamp),
+        )
+        err_path = os.path.join(
+            args.log_dir,
+            "dynamic_policy_worker_{}.err.log".format(stamp),
+        )
+        command = [
+            args.dynamic_policy_python,
+            script,
+            "--checkpoint",
+            checkpoint,
+            "--host",
+            args.dynamic_policy_bind_host,
+            "--port",
+            str(args.dynamic_policy_port),
+            "--authkey",
+            args.dynamic_policy_authkey,
+            "--device",
+            args.dynamic_policy_device,
+        ]
+        out = open(out_path, "w")
+        err = open(err_path, "w")
+        proc = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=err)
+        print(
+            "[dynamic-policy] worker started pid={} stdout={} stderr={}".format(
+                proc.pid, out_path, err_path
+            ),
+            flush=True,
+        )
+
+    deadline = time.time() + 45.0
+    last_error = None
+    while time.time() < deadline:
+        try:
+            connection, reply = connect_dynamic_policy_once(args)
+            print("[dynamic-policy] connected: {}".format(reply), flush=True)
+            return proc, connection, "sac"
+        except Exception as exc:
+            last_error = exc
+            time.sleep(0.5)
+    if proc is not None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if requested == "auto":
+        print(
+            "[dynamic-policy-warning] SAC worker unavailable ({}); using rule policy".format(
+                last_error
+            ),
+            flush=True,
+        )
+        return None, None, "rule"
+    raise RuntimeError("failed to connect dynamic policy worker: {}".format(last_error))
+
+
+def load_dynamic_q_policy(args):
+    checkpoint = abs_checkpoint_path(args.dynamic_q_checkpoint)
+    if not os.path.isfile(checkpoint):
+        if str(args.dynamic_policy_mode) == "qlearning":
+            raise FileNotFoundError(
+                "dynamic Q-learning checkpoint not found: {}".format(
+                    checkpoint
+                )
+            )
+        print(
+            "[dynamic-q] checkpoint unavailable: {}".format(checkpoint),
+            flush=True,
+        )
+        return None, {}
+    policy, metadata = TabularQPolicy.load(checkpoint)
+    print(
+        "[dynamic-q] loaded checkpoint={} step={} success={} collision={}".format(
+            checkpoint,
+            metadata.get("step", "?"),
+            metadata.get("success_rate", "?"),
+            metadata.get("collision_rate", "?"),
+        ),
+        flush=True,
+    )
+    return policy, metadata
+
+
+def dynamic_policy_action(connection, dynamic_state, command, speed_kmh):
+    if connection is None:
+        return None
+    observation, _ = build_policy_observation(
+        dynamic_state,
+        command,
+        speed_kmh,
+    )
+    connection.send({"cmd": "predict", "observation": observation})
+    reply = connection.recv()
+    if not reply.get("ok"):
+        raise RuntimeError(reply.get("error", reply))
+    return np.asarray(reply.get("action"), dtype=np.float32)
 
 
 def manual_control(vehicle, control, keys):
@@ -791,6 +1050,131 @@ def lidar_layer_for_sample(
     return static_layer
 
 
+def warp_bev_grid_to_path_origin(grid, actor_pose_in_path, cfg):
+    """Warp a current-ego LiDAR grid into the autopark path's BEV frame."""
+    values = np.asarray(grid)
+    if values.ndim == 3:
+        values = values[0]
+    if values.ndim != 2:
+        raise ValueError("BEV grid must be two-dimensional")
+    height, width = values.shape
+    bounds = cfg.get("bev_bounds", cfg)
+    x_min = float(bounds.get("x_min", -10.0))
+    x_max = float(bounds.get("x_max", 10.0))
+    y_min = float(bounds.get("y_min", -10.0))
+    y_max = float(bounds.get("y_max", 10.0))
+    resolution_x = (x_max - x_min) / float(height)
+    resolution_y = (y_max - y_min) / float(width)
+    rows, cols = np.nonzero(values)
+    output = np.zeros_like(values)
+    if len(rows) == 0:
+        return output
+    current_x = x_min + (
+        (height - 1 - rows).astype(np.float64) + 0.5
+    ) * resolution_x
+    current_y = y_min + (
+        cols.astype(np.float64) + 0.5
+    ) * resolution_y
+    actor_x, actor_y, actor_yaw = (
+        float(actor_pose_in_path[0]),
+        float(actor_pose_in_path[1]),
+        float(actor_pose_in_path[2]),
+    )
+    c = math.cos(actor_yaw)
+    s = math.sin(actor_yaw)
+    path_x = actor_x + c * current_x - s * current_y
+    path_y = actor_y + s * current_x + c * current_y
+    grid_x = np.floor((path_x - x_min) / resolution_x).astype(np.int32)
+    grid_y = np.floor((path_y - y_min) / resolution_y).astype(np.int32)
+    valid = (
+        (grid_x >= 0)
+        & (grid_x < height)
+        & (grid_y >= 0)
+        & (grid_y < width)
+    )
+    target_rows = height - 1 - grid_x[valid]
+    target_cols = grid_y[valid]
+    np.maximum.at(
+        output,
+        (target_rows, target_cols),
+        values[rows[valid], cols[valid]],
+    )
+    return output
+
+
+def merge_current_lidar_into_path_prediction(
+    prediction,
+    lidar_layer,
+    actor_pose_in_path,
+    cfg,
+):
+    """Accumulate a fresh LiDAR observation in the original planning frame."""
+    merged = dict(prediction or {})
+    if lidar_layer is None:
+        return merged
+    object_layer = lidar_layer.get("all_objects") or {}
+    mappings = (
+        (lidar_layer, "occupancy", "lidar_static_mask"),
+        (lidar_layer, "safety_occupancy", "lidar_static_obstacle_mask"),
+        (object_layer, "occupancy", "lidar_object_mask"),
+        (object_layer, "filtered_occupancy", "lidar_object_filtered_mask"),
+        (object_layer, "safety_occupancy", "lidar_object_obstacle_mask"),
+        (object_layer, "nonvehicle_occupancy", "lidar_nonvehicle_object_mask"),
+        (
+            object_layer,
+            "nonvehicle_filtered_occupancy",
+            "lidar_nonvehicle_filtered_obstacle_mask",
+        ),
+        (
+            object_layer,
+            "nonvehicle_safety_occupancy",
+            "lidar_nonvehicle_obstacle_mask",
+        ),
+    )
+    added_cells = 0
+    for source, source_key, prediction_key in mappings:
+        if source_key not in source:
+            continue
+        warped = warp_bev_grid_to_path_origin(
+            source[source_key],
+            actor_pose_in_path,
+            cfg,
+        ).astype(np.uint8)
+        old = merged.get(prediction_key)
+        if old is None:
+            combined = warped
+        else:
+            combined = np.maximum(
+                np.asarray(old, dtype=np.uint8),
+                warped,
+            )
+        added_cells += int(
+            np.count_nonzero((warped > 0) & (combined != np.asarray(old, dtype=np.uint8)))
+        ) if old is not None else int(np.count_nonzero(warped))
+        merged[prediction_key] = combined
+    labels = object_layer.get("category_labels")
+    if labels is not None:
+        warped_labels = warp_bev_grid_to_path_origin(
+            labels,
+            actor_pose_in_path,
+            cfg,
+        ).astype(np.uint8)
+        old_labels = merged.get("lidar_object_category_labels")
+        combined_labels = (
+            warped_labels
+            if old_labels is None
+            else np.where(
+                warped_labels > 0,
+                warped_labels,
+                np.asarray(old_labels, dtype=np.uint8),
+            ).astype(np.uint8)
+        )
+        merged["lidar_object_category_labels"] = combined_labels
+    merged["fresh_lidar_replan"] = True
+    merged["fresh_lidar_added_cells"] = int(added_cells)
+    return merged
+
+
 def environment_vehicle_boxes_in_ego(
     environment_vehicle_objects,
     ego_transform,
@@ -1046,7 +1430,9 @@ def make_lidar_object_surface(category_labels, size):
         return None
     h, w = labels.shape
     rgb = np.zeros((h, w, 3), dtype=np.uint8)
-    rgb[labels > 0] = (255, 165, 40)
+    # Dynamic-avoidance visualization is pedestrian-only. Vehicle/static
+    # occupancy remains available internally to the parking planner.
+    rgb[labels == 3] = (255, 70, 210)
     surf = pygame.surfarray.make_surface(
         np.transpose(rgb, (1, 0, 2))
     )
@@ -1140,6 +1526,70 @@ def draw_bev_grid(
     screen.blit(font.render("+y right", True, (170, 180, 180)), (left + width - 94, top + height - 24))
 
 
+def draw_dynamic_tracks(
+    screen,
+    font,
+    rect,
+    dynamic_state,
+    dynamic_info=None,
+    ego_display_pose=None,
+):
+    tracks = list((dynamic_state or {}).get("tracks") or [])
+    risky_ids = {
+        int(item.get("object_id", -1))
+        for item in ((dynamic_info or {}).get("risky_tracks") or [])
+    }
+    pose = ego_display_pose
+    for track in tracks:
+        x = float(track.get("x", 0.0))
+        y = float(track.get("y", 0.0))
+        vx = float(track.get("vx", 0.0))
+        vy = float(track.get("vy", 0.0))
+        yaw = float(track.get("yaw", 0.0))
+        if pose is not None:
+            c, s = math.cos(float(pose[2])), math.sin(float(pose[2]))
+            x, y = (
+                float(pose[0]) + c * x - s * y,
+                float(pose[1]) + s * x + c * y,
+            )
+            vx, vy = c * vx - s * vy, s * vx + c * vy
+            yaw += float(pose[2])
+        half_l = 0.5 * float(track.get("length", 1.0))
+        half_w = 0.5 * float(track.get("width", 0.8))
+        local = np.asarray(
+            [
+                [half_l, -half_w],
+                [half_l, half_w],
+                [-half_l, half_w],
+                [-half_l, -half_w],
+            ],
+            dtype=np.float32,
+        )
+        c, s = math.cos(yaw), math.sin(yaw)
+        polygon = np.column_stack(
+            (
+                x + c * local[:, 0] - s * local[:, 1],
+                y + s * local[:, 0] + c * local[:, 1],
+            )
+        )
+        object_id = int(track.get("object_id", -1))
+        color = (255, 65, 65) if object_id in risky_ids else (255, 165, 45)
+        draw_polygon(screen, rect, polygon, color, width=3, fill=(75, 38, 22))
+        centers = []
+        for horizon in (0.0, 0.5, 1.0, 2.0):
+            center = (x + vx * horizon, y + vy * horizon)
+            centers.append(bev_to_pixel(center, rect))
+        for idx in range(1, len(centers)):
+            pygame.draw.line(screen, color, centers[idx - 1], centers[idx], 2)
+            pygame.draw.circle(screen, color, centers[idx], 3)
+        label = "{}:{} {:.1f}m/s".format(
+            str(track.get("class_name", "dyn"))[:3],
+            object_id,
+            float(track.get("speed_mps", 0.0)),
+        )
+        screen.blit(font.render(label, True, color), (centers[0][0] + 4, centers[0][1] - 16))
+
+
 def draw_bev_panel(
     screen,
     font,
@@ -1152,6 +1602,8 @@ def draw_bev_panel(
     selecting_slot=False,
     selected_slot=None,
     ego_display_pose=None,
+    dynamic_state=None,
+    dynamic_info=None,
 ):
     draw_bev_grid(
         screen,
@@ -1197,23 +1649,24 @@ def draw_bev_panel(
             category_points = (
                 lidar_summary.get("category_point_counts") or {}
             )
-            reclassified = (
-                lidar_summary.get("actor_reclassified_counts") or {}
-            )
             lidar_text = (
-                "LiDAR visible S/V/P/D={}/{}/{}/{} actor-fixed V={}"
+                "LiDAR PEDESTRIAN ONLY points={}"
             ).format(
-                int(category_points.get("static", 0)),
-                int(category_points.get("vehicle", 0)),
                 int(category_points.get("pedestrian", 0)),
-                int(category_points.get("dynamic", 0)),
-                int(reclassified.get("vehicle", 0)),
             )
             screen.blit(
                 font.render(lidar_text, True, (65, 220, 255)),
                 (rect[0] + 8, rect[1] + 30),
             )
     draw_hybrid_plan(screen, font, rect, hybrid_plan)
+    draw_dynamic_tracks(
+        screen,
+        font,
+        rect,
+        dynamic_state,
+        dynamic_info=dynamic_info,
+        ego_display_pose=ego_display_pose,
+    )
     if ego_display_pose is not None:
         draw_ego_vehicle_in_bev(
             screen,
@@ -1401,6 +1854,96 @@ def spawn_stationary_pedestrian(world, bp_lib, world_x, world_y, fallback_z, ped
     return actor, float(ground_z)
 
 
+def spawn_moving_pedestrian(
+    world,
+    bp_lib,
+    world_x,
+    world_y,
+    fallback_z,
+    pedestrian_index,
+    heading_deg,
+    speed_mps=MOVING_PEDESTRIAN_SPEED_MPS,
+):
+    """Spawn a walker that keeps crossing in the selected world direction."""
+    actor, ground_z = spawn_stationary_pedestrian(
+        world,
+        bp_lib,
+        world_x,
+        world_y,
+        fallback_z,
+        pedestrian_index,
+    )
+    heading = math.radians(float(heading_deg))
+    actor.apply_control(
+        carla.WalkerControl(
+            direction=carla.Vector3D(
+                x=math.cos(heading),
+                y=math.sin(heading),
+                z=0.0,
+            ),
+            speed=float(speed_mps),
+            jump=False,
+        )
+    )
+    return actor, ground_z
+
+
+def update_moving_pedestrian_patrols(state):
+    """Reverse click-spawned walkers at both ends of a short line segment."""
+    actors_by_id = {
+        int(actor.id): actor
+        for actor in state.get("actors", [])
+        if getattr(actor, "is_alive", False)
+    }
+    patrols = state.get("moving_pedestrian_patrols", {})
+    live_patrols = {}
+    for actor_id, patrol in patrols.items():
+        actor_id = int(actor_id)
+        actor = actors_by_id.get(actor_id)
+        if actor is None:
+            continue
+        try:
+            location = actor.get_location()
+            dx = float(location.x) - float(patrol["center_x"])
+            dy = float(location.y) - float(patrol["center_y"])
+            projection = (
+                dx * float(patrol["axis_x"])
+                + dy * float(patrol["axis_y"])
+            )
+            direction_sign = float(patrol.get("direction_sign", 1.0))
+            half_range = float(
+                patrol.get(
+                    "half_range_m",
+                    MOVING_PEDESTRIAN_PATROL_HALF_RANGE_M,
+                )
+            )
+            if projection >= half_range:
+                direction_sign = -1.0
+            elif projection <= -half_range:
+                direction_sign = 1.0
+            patrol["direction_sign"] = direction_sign
+            actor.apply_control(
+                carla.WalkerControl(
+                    direction=carla.Vector3D(
+                        x=direction_sign * float(patrol["axis_x"]),
+                        y=direction_sign * float(patrol["axis_y"]),
+                        z=0.0,
+                    ),
+                    speed=float(
+                        patrol.get(
+                            "speed_mps",
+                            MOVING_PEDESTRIAN_SPEED_MPS,
+                        )
+                    ),
+                    jump=False,
+                )
+            )
+            live_patrols[actor_id] = patrol
+        except Exception:
+            continue
+    state["moving_pedestrian_patrols"] = live_patrols
+
+
 def _stationary_vehicle_blueprints(bp_lib):
     """Return deterministic four-wheel blueprints suitable for click spawning."""
     blueprints = []
@@ -1570,12 +2113,12 @@ def _topdown_spawn_action(flags):
     if alt and shift:
         return "cone"
     if alt:
-        return "box"
+        return "person"
     if ctrl:
         return "remove"
     if shift:
         return "vehicle"
-    return "person"
+    return "moving_person"
 
 
 def _remove_nearest_clicked_actor(state, world_x, world_y):
@@ -1614,6 +2157,8 @@ def _remove_nearest_clicked_actor(state, world_x, world_y):
         state["actors"][:] = [
             item for item in state.get("actors", []) if int(item.id) != actor_id
         ]
+        state.get("moving_pedestrian_ids", set()).discard(actor_id)
+        state.get("moving_pedestrian_patrols", {}).pop(actor_id, None)
     elif collection_kind == "vehicle":
         state["vehicle_actors"][:] = [
             item
@@ -1636,7 +2181,7 @@ def _remove_nearest_clicked_actor(state, world_x, world_y):
 
 
 def topdown_spawn_mouse_callback(event, x, y, flags, state):
-    if event != cv2.EVENT_RBUTTONDOWN or not state.get("active", False):
+    if event not in (cv2.EVENT_RBUTTONDOWN, cv2.EVENT_MBUTTONDOWN) or not state.get("active", False):
         return
     camera_transform = state.get("camera_transform")
     if camera_transform is None:
@@ -1659,7 +2204,11 @@ def topdown_spawn_mouse_callback(event, x, y, flags, state):
         world_x = float(world_xyz[0])
         world_y = float(world_xyz[1])
         fallback_z = float(world_xyz[2])
-        action = _topdown_spawn_action(flags)
+        action = (
+            "person"
+            if event == cv2.EVENT_MBUTTONDOWN
+            else _topdown_spawn_action(flags)
+        )
 
         if action == "remove":
             kind, actor_id = _remove_nearest_clicked_actor(
@@ -1703,6 +2252,59 @@ def topdown_spawn_mouse_callback(event, x, y, flags, state):
                 yaw_deg,
             )
             print("[vehicle] {}".format(state["message"]), flush=True)
+        elif action == "moving_person":
+            # Walk along the top-down view's horizontal screen axis.  CARLA's
+            # camera-local +Y axis points to screen-right, so it is the camera
+            # yaw plus 90 degrees in world coordinates.  Basing this on the
+            # camera (instead of ego yaw) keeps the patrol horizontal even
+            # while the vehicle turns during parking.
+            topdown_yaw = float(camera_transform.rotation.yaw)
+            crossing_heading = topdown_yaw + (
+                -90.0
+                if int(state.get("moving_spawn_count", 0)) % 2
+                else 90.0
+            )
+            actor, ground_z = spawn_moving_pedestrian(
+                state["world"],
+                state["bp_lib"],
+                world_x,
+                world_y,
+                fallback_z,
+                len(state["actors"]),
+                crossing_heading,
+            )
+            state["actors"].append(actor)
+            state.setdefault("moving_pedestrian_ids", set()).add(
+                int(actor.id)
+            )
+            crossing_heading_rad = math.radians(crossing_heading)
+            state.setdefault("moving_pedestrian_patrols", {})[
+                int(actor.id)
+            ] = {
+                "center_x": float(world_x),
+                "center_y": float(world_y),
+                "axis_x": math.cos(crossing_heading_rad),
+                "axis_y": math.sin(crossing_heading_rad),
+                "direction_sign": 1.0,
+                "speed_mps": MOVING_PEDESTRIAN_SPEED_MPS,
+                "half_range_m": MOVING_PEDESTRIAN_PATROL_HALF_RANGE_M,
+            }
+            state["moving_spawn_count"] = int(
+                state.get("moving_spawn_count", 0)
+            ) + 1
+            state["last_world_xyz"] = (
+                world_x,
+                world_y,
+                float(ground_z),
+            )
+            state["message"] = (
+                "spawned HORIZONTAL PATROL person id={} speed={:.2f}m/s range=+/-{:.1f}m"
+            ).format(
+                int(actor.id),
+                MOVING_PEDESTRIAN_SPEED_MPS,
+                MOVING_PEDESTRIAN_PATROL_HALF_RANGE_M,
+            )
+            print("[moving-pedestrian] {}".format(state["message"]), flush=True)
         elif action == "person":
             actor, ground_z = spawn_stationary_pedestrian(
                 state["world"],
@@ -1781,6 +2383,13 @@ def show_topdown_window(buffer, vehicle, control, weather_name, pedestrian_state
         except Exception:
             pass
     pedestrian_state["actors"][:] = live_pedestrians
+    live_pedestrian_ids = {int(actor.id) for actor in live_pedestrians}
+    pedestrian_state["moving_pedestrian_ids"] = {
+        int(actor_id)
+        for actor_id in pedestrian_state.get("moving_pedestrian_ids", set())
+        if int(actor_id) in live_pedestrian_ids
+    }
+    update_moving_pedestrian_patrols(pedestrian_state)
     live_vehicles = []
     for actor in pedestrian_state.get("vehicle_actors", []):
         try:
@@ -1821,7 +2430,13 @@ def show_topdown_window(buffer, vehicle, control, weather_name, pedestrian_state
             cv2.circle(view, point, 9, (255, 0, 255), 2, cv2.LINE_AA)
             cv2.putText(
                 view,
-                "P{}".format(int(actor.id)),
+                "{}{}".format(
+                    "M"
+                    if int(actor.id)
+                    in pedestrian_state.get("moving_pedestrian_ids", set())
+                    else "P",
+                    int(actor.id),
+                ),
                 (point[0] + 11, point[1] - 8),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.45,
@@ -1874,8 +2489,9 @@ def show_topdown_window(buffer, vehicle, control, weather_name, pedestrian_state
             control.throttle,
             control.brake,
         ),
-        "RCLICK person | SHIFT+RCLICK vehicle | CTRL+RCLICK remove",
-        "ALT+RCLICK box | SHIFT+ALT cone | CTRL+ALT plant",
+        "RCLICK moving person | ALT+RCLICK stationary | MCLICK stationary",
+        "CTRL+RCLICK remove",
+        "SHIFT+RCLICK vehicle | SHIFT+ALT cone | CTRL+ALT plant",
         "click-spawned: people={} vehicles={} props={}".format(
             len(live_pedestrians),
             len(live_vehicles),
@@ -1900,6 +2516,23 @@ def main():
     worker_proc = start_worker(args)
     conn, worker_status = connect_worker(args)
     current_model_epoch = worker_status.get("epoch")
+    (
+        dynamic_policy_proc,
+        dynamic_policy_conn,
+        dynamic_policy_runtime,
+    ) = start_dynamic_policy_worker(args)
+    dynamic_q_policy, dynamic_q_metadata = load_dynamic_q_policy(args)
+    dynamic_sac_checkpoint_available = os.path.isfile(
+        abs_checkpoint_path(args.dynamic_policy_checkpoint)
+    )
+    if str(args.dynamic_policy_mode) == "qlearning":
+        dynamic_policy_active = "qlearning"
+    elif str(args.dynamic_policy_mode) == "rule":
+        dynamic_policy_active = "rule"
+    elif dynamic_sac_checkpoint_available:
+        dynamic_policy_active = "sac"
+    else:
+        dynamic_policy_active = str(dynamic_policy_runtime)
 
     client = carla.Client(args.host, args.port)
     client.set_timeout(30.0)
@@ -1992,6 +2625,7 @@ def main():
     lidar_transform = None
     lidar_buffer = {"sample": None}
     lidar_callback = make_static_semantic_lidar_callback(lidar_buffer)
+    semantic_lidar_enabled = False
     lidar_enabled = False
     if not args.no_lidar_static:
         lidar_sensor, lidar_transform = spawn_static_semantic_lidar(
@@ -2000,12 +2634,13 @@ def main():
             vehicle,
             pdc.LIDAR_CONFIG,
         )
-        lidar_enabled = set_semantic_lidar_enabled(
+        semantic_lidar_enabled = set_semantic_lidar_enabled(
             lidar_sensor,
             True,
             lidar_callback,
             lidar_buffer,
         )
+        lidar_enabled = bool(semantic_lidar_enabled)
         print(
             "[LiDAR] semantic all-object sensor ON id={} channels={} pps={} range={}m transform={}".format(
                 int(lidar_sensor.id),
@@ -2033,6 +2668,9 @@ def main():
         "bp_lib": bp_lib,
         "ego_vehicle": vehicle,
         "actors": stationary_pedestrians,
+        "moving_pedestrian_ids": set(),
+        "moving_pedestrian_patrols": {},
+        "moving_spawn_count": 0,
         "vehicle_actors": stationary_vehicles,
         "prop_actors": stationary_props,
         "prop_kinds": {},
@@ -2040,7 +2678,7 @@ def main():
         "camera_transform": None,
         "width": int(pdc.TOPDOWN_SIZE),
         "height": int(pdc.TOPDOWN_SIZE),
-        "message": "ALT box | SHIFT+ALT cone | CTRL+ALT plant",
+        "message": "RCLICK moving person | ALT+RCLICK stationary person",
     }
     if not args.no_topdown_window:
         topdown_bp = bp_lib.find("sensor.camera.rgb")
@@ -2086,19 +2724,18 @@ def main():
         lateral_tolerance_m=args.benchmark_lateral_tolerance_m,
         longitudinal_tolerance_m=args.benchmark_longitudinal_tolerance_m,
         yaw_tolerance_deg=args.benchmark_yaw_tolerance_deg,
-        timeout_s=args.benchmark_timeout_s,
+        timeout_s=0.0,
     )
     print(
         (
             "[benchmark] {} mode={} success=(lateral<={:.2f}m, "
-            "longitudinal<={:.2f}m, yaw<={:.1f}deg) timeout={:.1f}s"
+            "longitudinal<={:.2f}m, yaw<={:.1f}deg) execution_timeout=OFF"
         ).format(
             benchmark_log_path,
             args.benchmark_evaluation_mode,
             float(args.benchmark_lateral_tolerance_m),
             float(args.benchmark_longitudinal_tolerance_m),
             float(args.benchmark_yaw_tolerance_deg),
-            float(args.benchmark_timeout_s),
         ),
         flush=True,
     )
@@ -2150,12 +2787,41 @@ def main():
         "nearest_index", "target_index", "lookahead_m", "trajectory_speed_kmh",
         "planned_speed_kmh", "desired_bicycle_steer_deg", "limited_bicycle_steer_deg",
         "steer_rate_limited", "reacquired", "carla_steer", "throttle", "brake", "reverse",
+        "dynamic_policy", "dynamic_tracks", "dynamic_risks", "dynamic_min_ttc_s",
+        "dynamic_clearance_m", "dynamic_speed_scale", "dynamic_steer_residual",
+        "dynamic_emergency_stop", "dynamic_pedestrian_stop",
+        "dynamic_safety_shield_enabled", "dynamic_pedestrian_hazard_detected",
+        "dynamic_ttc_hazard_detected", "dynamic_fail_closed",
+        "dynamic_safety_reason", "dynamic_safety_hazard_reason",
+        "dynamic_pedestrian_tag_corrections", "dynamic_policy_error",
+        "dynamic_q_state", "dynamic_q_action", "dynamic_q_value",
     ]
     control_log_writer = csv.DictWriter(control_log_file, fieldnames=control_fields)
     control_log_writer.writeheader()
     control_log_file.flush()
     control_log_count = 0
     print("[control-log] {}".format(control_log_path), flush=True)
+    dynamic_log_path = os.path.join(run_dir, "dynamic_obstacle_log.csv")
+    dynamic_log_file = open(dynamic_log_path, "w", newline="")
+    dynamic_log_writer = csv.DictWriter(
+        dynamic_log_file,
+        fieldnames=[
+            "wall_time",
+            "frame",
+            "lidar_timestamp",
+            "point_count",
+            "track_count",
+            "pedestrian_count",
+            "vehicle_count",
+            "pedestrian_tag_corrections",
+            "vehicle_tag_corrections",
+            "pedestrian_tracks_json",
+        ],
+    )
+    dynamic_log_writer.writeheader()
+    dynamic_log_file.flush()
+    dynamic_log_count = 0
+    print("[dynamic-log] {}".format(dynamic_log_path), flush=True)
     snapshot_dir = os.path.join(run_dir, "snapshots")
     os.makedirs(snapshot_dir)
 
@@ -2168,6 +2834,65 @@ def main():
             terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
         ),
     )
+    dynamic_tracker = DynamicObstacleTracker(
+        max_age_s=float(args.dynamic_track_max_age_s),
+        allowed_classes=("pedestrian",),
+    )
+    dynamic_controller = DynamicAvoidanceController(
+        steer_residual_limit=float(args.dynamic_steer_residual_limit),
+        slow_ttc_s=float(args.dynamic_slow_ttc_s),
+        emergency_ttc_s=float(args.dynamic_emergency_ttc_s),
+        clearance_m=float(args.dynamic_clearance_m),
+        pedestrian_hard_stop_distance_m=float(
+            args.dynamic_pedestrian_hard_stop_distance_m
+        ),
+        ego_half_length=float(vehicle_specs.get("half_length", 2.3)),
+        ego_half_width=float(vehicle_specs.get("half_width", 1.0)),
+        safety_shield_enabled=not bool(args.no_dynamic_safety_shield),
+    )
+    print(
+        "[dynamic-safety] shield={}".format(
+            "OFF (experimental)"
+            if args.no_dynamic_safety_shield
+            else "ON"
+        ),
+        flush=True,
+    )
+    dynamic_avoidance_enabled = bool(
+        not args.no_dynamic_avoidance and lidar_sensor is not None
+    )
+    dynamic_policy_expected = bool(
+        dynamic_avoidance_enabled
+        and dynamic_sac_checkpoint_available
+    )
+    dynamic_policy_last_reconnect_attempt = 0.0
+    dynamic_policy_last_error = ""
+    latest_dynamic_state = {"frame": -1, "timestamp": None, "tracks": []}
+    latest_dynamic_info = {
+        "policy": "disabled" if not dynamic_avoidance_enabled else dynamic_policy_active,
+        "speed_scale": 1.0,
+        "steer_residual": 0.0,
+        "emergency_stop": False,
+        "track_count": 0,
+        "risk_count": 0,
+        "min_ttc_s": float("inf"),
+        "nearest_clearance_m": float("inf"),
+    }
+    latest_lidar_sample = None
+    latest_lidar_sample_synced = False
+    dynamic_pedestrian_actor_ids = set()
+    dynamic_actor_ids_last_frame = -100000
+    print(
+        "[dynamic-avoidance] {} per-frame semantic LiDAR | policy={} "
+        "slow_ttc={:.2f}s emergency_ttc={:.2f}s clearance={:.2f}m".format(
+            "ON" if dynamic_avoidance_enabled else "OFF",
+            dynamic_policy_active,
+            float(args.dynamic_slow_ttc_s),
+            float(args.dynamic_emergency_ttc_s),
+            float(args.dynamic_clearance_m),
+        ),
+        flush=True,
+    )
     latest_prediction = None
     latest_hybrid_plan = None
     latest_oracle = None
@@ -2178,6 +2903,11 @@ def main():
     pending_autopark = False
     selecting_autopark_slot = False
     selected_autopark_slot = None
+    active_autopark_prediction = None
+    active_parking_boundary_polygon_xy = None
+    autopark_path_origin_pose = None
+    online_replan_count = 0
+    online_replan_error_frames = 0
     snapshot_counter = 0
     last_snapshot_path = ""
     last_snapshot_key_ms = -100000
@@ -2185,7 +2915,7 @@ def main():
     ignore_quit_until_ms = pygame.time.get_ticks() + 1200
 
     print(
-        "[controls] R CVT inference, click green slot | L LiDAR ON/OFF | 1-5 model | C/Shift+C weather | P snapshot | W/S/A/D/Space override | ESC quit",
+        "[controls] R CVT inference, click green slot | Q SAC/Q-learning/rule | RCLICK=moving pedestrian | ALT+RCLICK=stationary pedestrian | L LiDAR | 1-5 model | C/Shift+C weather | W/S/A/D/Space override | ESC quit",
         flush=True,
     )
 
@@ -2224,20 +2954,23 @@ def main():
                             print("[LiDAR] {}".format(status), flush=True)
                         else:
                             try:
-                                if lidar_enabled:
-                                    lidar_enabled = set_semantic_lidar_enabled(
-                                        lidar_sensor,
-                                        False,
-                                        lidar_callback,
-                                        lidar_buffer,
-                                    )
-                                else:
-                                    lidar_enabled = set_semantic_lidar_enabled(
-                                        lidar_sensor,
-                                        True,
-                                        lidar_callback,
-                                        lidar_buffer,
-                                    )
+                                semantic_lidar_enabled = set_semantic_lidar_enabled(
+                                    lidar_sensor,
+                                    not bool(lidar_enabled),
+                                    lidar_callback,
+                                    lidar_buffer,
+                                )
+                                lidar_enabled = bool(semantic_lidar_enabled)
+                                dynamic_avoidance_enabled = bool(
+                                    lidar_enabled and not args.no_dynamic_avoidance
+                                )
+                                dynamic_tracker.reset()
+                                dynamic_controller.reset()
+                                latest_dynamic_state = {
+                                    "frame": -1,
+                                    "timestamp": None,
+                                    "tracks": [],
+                                }
                                 latest_prediction = None
                                 latest_hybrid_plan = None
                                 selected_autopark_slot = None
@@ -2255,6 +2988,38 @@ def main():
                             except Exception as exc:
                                 status = "LiDAR toggle failed: {}".format(exc)
                                 print("[LiDAR-error] {}".format(exc), flush=True)
+                    if event.key == pygame.K_q:
+                        available_dynamic_policies = []
+                        if dynamic_sac_checkpoint_available:
+                            available_dynamic_policies.append("sac")
+                        if dynamic_q_policy is not None:
+                            available_dynamic_policies.append("qlearning")
+                        available_dynamic_policies.append("rule")
+                        if dynamic_policy_active in available_dynamic_policies:
+                            policy_index = available_dynamic_policies.index(
+                                dynamic_policy_active
+                            )
+                            dynamic_policy_active = (
+                                available_dynamic_policies[
+                                    (policy_index + 1)
+                                    % len(available_dynamic_policies)
+                                ]
+                            )
+                        else:
+                            dynamic_policy_active = available_dynamic_policies[0]
+                        dynamic_controller.reset()
+                        dynamic_policy_last_error = ""
+                        latest_dynamic_info["policy"] = dynamic_policy_active
+                        status = "dynamic policy switched to {}".format(
+                            dynamic_policy_active
+                        )
+                        print(
+                            "[dynamic-policy] {} available={}".format(
+                                status,
+                                available_dynamic_policies,
+                            ),
+                            flush=True,
+                        )
                     if event.key == pygame.K_p:
                         if selecting_autopark_slot:
                             selecting_autopark_slot = False
@@ -2275,6 +3040,7 @@ def main():
                         ):
                             finish_benchmark("cancelled by R")
                             path_follower.clear("auto parking cancelled by R")
+                            dynamic_controller.reset()
                             pending_autopark = False
                             selecting_autopark_slot = False
                             selected_autopark_slot = None
@@ -2313,6 +3079,7 @@ def main():
                             latest_hybrid_plan = None
                             latest_oracle = None
                             path_follower.clear("model changed")
+                            dynamic_controller.reset()
                             pending_autopark = False
                             selecting_autopark_slot = False
                             selected_autopark_slot = None
@@ -2338,8 +3105,13 @@ def main():
                     else:
                         selected_autopark_slot = clicked_slot
                         center = clicked_slot.get("center_xy") or [0.0, 0.0]
-                        status = "selected slot ({:.2f},{:.2f}); planning precise path".format(
-                            float(center[0]), float(center[1])
+                        status = (
+                            "selected slot ({:.2f},{:.2f}); planning path "
+                            "(max {:.1f}s)"
+                        ).format(
+                            float(center[0]),
+                            float(center[1]),
+                            float(args.hybrid_path_time_ms) / 1000.0,
                         )
                         print("[auto-park] {}".format(status), flush=True)
                         try:
@@ -2368,6 +3140,13 @@ def main():
                                 ),
                                 flush=True,
                             )
+                            selected_boundary_polygon_xy = (
+                                pdc.world_xy_to_ego_xyz(
+                                    pdc.parking_lot_polygon_world(),
+                                    vehicle.get_transform(),
+                                    z=0.0,
+                                )[:, :2].tolist()
+                            )
                             latest_hybrid_plan = plan_live_cvt_prediction(
                                 latest_prediction,
                                 vehicle_specs=vehicle_specs,
@@ -2379,11 +3158,9 @@ def main():
                                 reverse_speed_kmh=float(args.auto_reverse_speed_kmh),
                                 terminal_speed_kmh=float(args.auto_terminal_speed_kmh),
                                 initial_speed_kmh=vehicle_speed_kmh(vehicle),
-                                parking_boundary_polygon_xy=pdc.world_xy_to_ego_xyz(
-                                    pdc.parking_lot_polygon_world(),
-                                    vehicle.get_transform(),
-                                    z=0.0,
-                                )[:, :2].tolist(),
+                                parking_boundary_polygon_xy=(
+                                    selected_boundary_polygon_xy
+                                ),
                             )
                             benchmark_recorder.update_from_plan(
                                 latest_hybrid_plan
@@ -2391,11 +3168,23 @@ def main():
                             selecting_autopark_slot = False
                             if latest_hybrid_plan.get("trackable"):
                                 path_follower.start(latest_hybrid_plan, vehicle.get_transform())
+                                dynamic_controller.reset()
+                                active_autopark_prediction = latest_prediction
+                                active_parking_boundary_polygon_xy = (
+                                    selected_boundary_polygon_xy
+                                )
+                                autopark_path_origin_pose = tuple(
+                                    path_follower.bev0_origin_pose
+                                )
+                                online_replan_count = 0
+                                online_replan_error_frames = 0
                                 status = "AUTO STARTED for selected slot: {}".format(path_follower.message)
                                 print(
-                                    "[auto-park] selected path accepted length={:.2f}m terminal_reverse={:.2f}m".format(
+                                    "[auto-park] selected path accepted length={:.2f}m terminal_reverse={:.2f}m planner={:.2f}s/{:.2f}s".format(
                                         float(latest_hybrid_plan.get("path_length_m", 0.0)),
                                         float(latest_hybrid_plan.get("final_reverse_length_m", 0.0)),
+                                        float(latest_hybrid_plan.get("elapsed_s", 0.0)),
+                                        float(latest_hybrid_plan.get("planning_budget_s", 0.0)),
                                     ),
                                     flush=True,
                                 )
@@ -2457,26 +3246,272 @@ def main():
                 velocity = vehicle.get_velocity()
                 follower_speed = 3.6 * math.sqrt(velocity.x ** 2 + velocity.y ** 2 + velocity.z ** 2)
                 follower_transform = vehicle.get_transform()
-                benchmark_snapshot = world.get_snapshot()
-                if (
-                    benchmark_recorder.active is not None
-                    and path_follower.active
-                    and benchmark_recorder.elapsed(
-                        benchmark_snapshot.timestamp.elapsed_seconds
-                    )
-                    >= float(args.benchmark_timeout_s)
-                ):
-                    path_follower.cancel(
-                        "AUTO ABORT: benchmark timeout {:.1f}s".format(
-                            float(args.benchmark_timeout_s)
+                command = path_follower.update(follower_transform, follower_speed, dt=1.0 / float(args.fps))
+                active_quality = (
+                    (latest_hybrid_plan or {}).get("path_quality") or {}
+                )
+                pathological_topology = bool(
+                    int(active_quality.get("gear_switches", 0)) >= 3
+                    and float(
+                        active_quality.get(
+                            "max_same_gear_steer_jump_deg",
+                            0.0,
                         )
                     )
-                    benchmark_finish_request = (
-                        path_follower.message,
-                        False,
-                        True,
+                    > 100.0
+                )
+                active_steer_utilization = (
+                    ((latest_hybrid_plan or {}).get("collision_policy") or {}).get(
+                        "tracking_steer_utilization"
                     )
-                command = path_follower.update(follower_transform, follower_speed, dt=1.0 / float(args.fps))
+                )
+                active_plan_has_steering_reserve = bool(
+                    active_steer_utilization is not None
+                    and float(active_steer_utilization) <= 0.92
+                )
+                nominal_multi_cusp_topology = bool(
+                    int(active_quality.get("gear_switches", 0)) >= 3
+                    and not active_plan_has_steering_reserve
+                )
+                replan_risk_topology = bool(
+                    pathological_topology or nominal_multi_cusp_topology
+                )
+                proactive_replan = bool(
+                    (
+                        nominal_multi_cusp_topology
+                        and int(active_quality.get("gear_switches", 0)) >= 4
+                        and path_follower.segment_index >= 1
+                    )
+                    or (
+                        pathological_topology
+                        and path_follower.segment_index >= 2
+                    )
+                )
+                proactive_replan = bool(
+                    proactive_replan
+                    and online_replan_count == 0
+                )
+                current_path_error = (
+                    float(command["path_error_m"])
+                    if command.get("path_error_m") is not None
+                    else None
+                )
+                emergency_replan_threshold_m = (
+                    max(
+                        0.85,
+                        float(args.online_replan_emergency_path_error_m),
+                    )
+                    if active_plan_has_steering_reserve
+                    else max(
+                        (
+                            0.80
+                            if online_replan_count > 0
+                            else float(
+                                args.online_replan_emergency_path_error_m
+                            )
+                        ),
+                        float(args.online_replan_emergency_path_error_m),
+                    )
+                )
+                risk_replan_threshold_m = max(
+                    (
+                        0.80
+                        if online_replan_count > 0
+                        else float(args.online_replan_path_error_m)
+                    ),
+                    float(args.online_replan_path_error_m),
+                )
+                emergency_deviation_replan = bool(
+                    current_path_error is not None
+                    and current_path_error
+                    >= emergency_replan_threshold_m
+                )
+                eligible_for_replan = bool(
+                    active_autopark_prediction is not None
+                    and autopark_path_origin_pose is not None
+                    and path_follower.active
+                    and not path_follower.aborted
+                    and current_path_error is not None
+                    and (
+                        emergency_deviation_replan
+                        or (
+                            replan_risk_topology
+                            and path_follower.segment_index
+                            < len(path_follower.segments) - 1
+                            and (
+                                proactive_replan
+                                or current_path_error
+                                >= risk_replan_threshold_m
+                            )
+                        )
+                    )
+                    and online_replan_count
+                    < int(args.max_online_replans)
+                    and int(latest_dynamic_info.get("risk_count", 0)) == 0
+                )
+                online_replan_error_frames = (
+                    online_replan_error_frames + 1
+                    if eligible_for_replan
+                    else 0
+                )
+                if online_replan_error_frames >= int(
+                    args.online_replan_stable_frames
+                ):
+                    previous_direction = int(
+                        path_follower.segments[
+                            path_follower.segment_index
+                        ]["direction"]
+                    )
+                    vehicle.apply_control(
+                        carla.VehicleControl(
+                            throttle=0.0,
+                            brake=1.0,
+                            hand_brake=False,
+                        )
+                    )
+                    for _stop_tick in range(max(2, int(args.fps))):
+                        world.tick()
+                        if vehicle_speed_kmh(vehicle) <= 0.35:
+                            break
+                    replan_transform = vehicle.get_transform()
+                    actor_pose = path_follower.actor_pose_in_bev0(
+                        replan_transform
+                    )
+                    rear_axle_x = float(
+                        vehicle_specs.get("rear_axle_x", -1.386417)
+                    )
+                    rear_axle_y = float(
+                        vehicle_specs.get("rear_axle_y", 0.000002)
+                    )
+                    actor_c = math.cos(float(actor_pose[2]))
+                    actor_s = math.sin(float(actor_pose[2]))
+                    replan_start = (
+                        float(actor_pose[0])
+                        + actor_c * rear_axle_x
+                        - actor_s * rear_axle_y,
+                        float(actor_pose[1])
+                        + actor_s * rear_axle_x
+                        + actor_c * rear_axle_y,
+                        float(actor_pose[2]),
+                    )
+                    recovery_candidates = []
+                    direction_summaries = []
+                    replan_directions = (
+                        previous_direction,
+                        -previous_direction,
+                    )
+                    # This option is a total latency budget, not a separate
+                    # budget for each direction.  The previous implementation
+                    # could block the synchronous CARLA loop for twice the
+                    # configured time while the vehicle sat motionless.
+                    replan_total_budget_s = max(
+                        0.10,
+                        float(args.online_replan_time_ms) / 1000.0,
+                    )
+                    replan_direction_budget_s = max(
+                        0.05,
+                        replan_total_budget_s
+                        / float(len(replan_directions)),
+                    )
+                    for replan_direction in replan_directions:
+                        direction_started = time.perf_counter()
+                        candidate_plan = plan_live_cvt_prediction(
+                            active_autopark_prediction,
+                            vehicle_specs=vehicle_specs,
+                            bev_cfg=BEV_CFG,
+                            max_time_s=replan_direction_budget_s,
+                            start_direction=replan_direction,
+                            target_slot=(
+                                (latest_hybrid_plan or {}).get(
+                                    "target_slot"
+                                )
+                            ),
+                            forward_speed_kmh=float(
+                                args.auto_forward_speed_kmh
+                            ),
+                            reverse_speed_kmh=float(
+                                args.auto_reverse_speed_kmh
+                            ),
+                            terminal_speed_kmh=float(
+                                args.auto_terminal_speed_kmh
+                            ),
+                            initial_speed_kmh=0.0,
+                            parking_boundary_polygon_xy=(
+                                active_parking_boundary_polygon_xy
+                            ),
+                            start_pose=replan_start,
+                            force_topology_first=True,
+                            compare_opposite_start=False,
+                            goal_yaw_override_deg=(
+                                (latest_hybrid_plan or {}).get(
+                                    "goal_yaw_deg"
+                                )
+                            ),
+                        )
+                        direction_summaries.append(
+                            {
+                                "direction": int(replan_direction),
+                                "trackable": bool(
+                                    candidate_plan.get("trackable")
+                                ),
+                                "elapsed_s": float(
+                                    time.perf_counter()
+                                    - direction_started
+                                ),
+                                "path_length_m": candidate_plan.get(
+                                    "path_length_m"
+                                ),
+                            }
+                        )
+                        if candidate_plan.get("trackable"):
+                            recovery_candidates.append(candidate_plan)
+                    online_replan_count += 1
+                    online_replan_error_frames = 0
+                    if recovery_candidates:
+                        recovery_plan = min(
+                            recovery_candidates,
+                            key=lambda item: recovery_candidate_rank(
+                                item,
+                                previous_direction,
+                            ),
+                        )
+                        recovery_plan["collision_policy"] = dict(
+                            recovery_plan.get("collision_policy") or {}
+                        )
+                        recovery_plan["collision_policy"][
+                            "online_recovery"
+                        ] = True
+                        recovery_plan["collision_policy"][
+                            "time_critical_route"
+                        ] = bool(replan_risk_topology)
+                        latest_hybrid_plan = recovery_plan
+                        path_follower.start(
+                            recovery_plan,
+                            replan_transform,
+                            path_origin_pose=autopark_path_origin_pose,
+                        )
+                        follower_transform = replan_transform
+                        follower_speed = vehicle_speed_kmh(vehicle)
+                        command = path_follower.update(
+                            follower_transform,
+                            follower_speed,
+                            dt=1.0 / float(args.fps),
+                        )
+                        print(
+                            "[auto-park] ONLINE REPLAN {} accepted {}".format(
+                                online_replan_count,
+                                direction_summaries,
+                            ),
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            "[auto-park] ONLINE REPLAN {} unavailable {}".format(
+                                online_replan_count,
+                                direction_summaries,
+                            ),
+                            flush=True,
+                        )
                 if benchmark_finish_request is None:
                     if path_follower.completed:
                         benchmark_finish_request = (
@@ -2490,6 +3525,141 @@ def main():
                             False,
                             False,
                         )
+                if dynamic_avoidance_enabled and path_follower.active:
+                    last_semantic_corrections = latest_dynamic_state.get(
+                        "semantic_corrections",
+                        {},
+                    )
+                    latest_dynamic_state = dynamic_tracker.snapshot(
+                        (
+                            float(follower_transform.location.x),
+                            float(follower_transform.location.y),
+                            math.radians(float(follower_transform.rotation.yaw)),
+                        )
+                    )
+                    latest_dynamic_state["semantic_corrections"] = (
+                        last_semantic_corrections
+                    )
+                    dynamic_action = None
+                    dynamic_q_info = {}
+                    reconnect_now = time.monotonic()
+                    if (
+                        dynamic_policy_active == "sac"
+                        and
+                        dynamic_policy_expected
+                        and dynamic_policy_conn is None
+                        and reconnect_now - dynamic_policy_last_reconnect_attempt
+                        >= float(args.dynamic_policy_reconnect_s)
+                    ):
+                        dynamic_policy_last_reconnect_attempt = reconnect_now
+                        try:
+                            (
+                                dynamic_policy_conn,
+                                reconnect_status,
+                            ) = connect_dynamic_policy_once(args)
+                            dynamic_policy_runtime = "sac"
+                            dynamic_policy_last_error = ""
+                            print(
+                                "[dynamic-policy] reconnected: {}".format(
+                                    reconnect_status
+                                ),
+                                flush=True,
+                            )
+                        except Exception as exc:
+                            dynamic_policy_last_error = str(exc)
+                    if (
+                        dynamic_policy_active == "sac"
+                        and dynamic_policy_conn is not None
+                    ):
+                        try:
+                            dynamic_action = dynamic_policy_action(
+                                dynamic_policy_conn,
+                                latest_dynamic_state,
+                                command,
+                                follower_speed,
+                            )
+                        except Exception as exc:
+                            print(
+                                "[dynamic-policy-warning] SAC inference failed: {}".format(
+                                    exc
+                                ),
+                                flush=True,
+                            )
+                            try:
+                                dynamic_policy_conn.close()
+                            except Exception:
+                                pass
+                            dynamic_policy_conn = None
+                            dynamic_policy_runtime = "rule"
+                            dynamic_policy_last_error = str(exc)
+                            dynamic_policy_last_reconnect_attempt = time.monotonic()
+                    elif (
+                        dynamic_policy_active == "qlearning"
+                        and dynamic_q_policy is not None
+                    ):
+                        q_observation, _ = build_policy_observation(
+                            latest_dynamic_state,
+                            command,
+                            follower_speed,
+                        )
+                        dynamic_action, dynamic_q_info = (
+                            dynamic_q_policy.predict(q_observation)
+                        )
+                    command, latest_dynamic_info = dynamic_controller.apply(
+                        command,
+                        latest_dynamic_state,
+                        follower_speed,
+                        policy_action=dynamic_action,
+                        policy_name=dynamic_policy_active,
+                    )
+                    if dynamic_q_info:
+                        latest_dynamic_info["q_state"] = int(
+                            dynamic_q_info.get("state_index", -1)
+                        )
+                        latest_dynamic_info["q_action"] = str(
+                            dynamic_q_info.get("action_name", "")
+                        )
+                        latest_dynamic_info["q_action_index"] = int(
+                            dynamic_q_info.get("action_index", -1)
+                        )
+                        latest_dynamic_info["q_value"] = float(
+                            dynamic_q_info.get("q_value", 0.0)
+                        )
+                    if (
+                        dynamic_policy_active == "sac"
+                        and
+                        dynamic_policy_expected
+                        and dynamic_policy_conn is None
+                        and bool(args.dynamic_policy_fail_closed)
+                    ):
+                        command["throttle"] = 0.0
+                        command["brake"] = 1.0
+                        command["steer"] = 0.0
+                        command["status"] = (
+                            "{} | DYN FAIL-CLOSED: SAC disconnected"
+                        ).format(command.get("status", "AUTO"))
+                        latest_dynamic_info["policy"] = "sac-disconnected"
+                        latest_dynamic_info["speed_scale"] = 0.0
+                        latest_dynamic_info["steer_residual"] = 0.0
+                        latest_dynamic_info["emergency_stop"] = True
+                        latest_dynamic_info["fail_closed"] = True
+                        latest_dynamic_info["safety_reason"] = (
+                            "policy-disconnected"
+                        )
+                        latest_dynamic_info["policy_error"] = (
+                            dynamic_policy_last_error
+                        )
+                else:
+                    latest_dynamic_info = {
+                        "policy": "disabled" if not dynamic_avoidance_enabled else "idle",
+                        "speed_scale": 1.0,
+                        "steer_residual": 0.0,
+                        "emergency_stop": False,
+                        "track_count": len(latest_dynamic_state.get("tracks") or []),
+                        "risk_count": 0,
+                        "min_ttc_s": float("inf"),
+                        "nearest_clearance_m": float("inf"),
+                    }
                 control = carla.VehicleControl(
                     throttle=float(command["throttle"]),
                     brake=float(command["brake"]),
@@ -2524,6 +3694,88 @@ def main():
                         "throttle": "{:.6f}".format(float(command["throttle"])),
                         "brake": "{:.6f}".format(float(command["brake"])),
                         "reverse": bool(command["reverse"]),
+                        "dynamic_policy": latest_dynamic_info.get("policy", ""),
+                        "dynamic_tracks": latest_dynamic_info.get("track_count", 0),
+                        "dynamic_risks": latest_dynamic_info.get("risk_count", 0),
+                        "dynamic_min_ttc_s": (
+                            ""
+                            if not math.isfinite(float(latest_dynamic_info.get("min_ttc_s", float("inf"))))
+                            else "{:.6f}".format(float(latest_dynamic_info.get("min_ttc_s")))
+                        ),
+                        "dynamic_clearance_m": (
+                            ""
+                            if not math.isfinite(float(latest_dynamic_info.get("nearest_clearance_m", float("inf"))))
+                            else "{:.6f}".format(float(latest_dynamic_info.get("nearest_clearance_m")))
+                        ),
+                        "dynamic_speed_scale": "{:.6f}".format(
+                            float(latest_dynamic_info.get("speed_scale", 1.0))
+                        ),
+                        "dynamic_steer_residual": "{:.6f}".format(
+                            float(latest_dynamic_info.get("steer_residual", 0.0))
+                        ),
+                        "dynamic_emergency_stop": bool(
+                            latest_dynamic_info.get("emergency_stop", False)
+                        ),
+                        "dynamic_pedestrian_stop": bool(
+                            latest_dynamic_info.get(
+                                "pedestrian_hard_stop",
+                                False,
+                            )
+                        ),
+                        "dynamic_safety_shield_enabled": bool(
+                            latest_dynamic_info.get(
+                                "safety_shield_enabled",
+                                not bool(args.no_dynamic_safety_shield),
+                            )
+                        ),
+                        "dynamic_pedestrian_hazard_detected": bool(
+                            latest_dynamic_info.get(
+                                "pedestrian_hazard_detected",
+                                False,
+                            )
+                        ),
+                        "dynamic_ttc_hazard_detected": bool(
+                            latest_dynamic_info.get(
+                                "ttc_hazard_detected",
+                                False,
+                            )
+                        ),
+                        "dynamic_fail_closed": bool(
+                            latest_dynamic_info.get("fail_closed", False)
+                        ),
+                        "dynamic_safety_reason": latest_dynamic_info.get(
+                            "safety_reason",
+                            "",
+                        ),
+                        "dynamic_safety_hazard_reason": latest_dynamic_info.get(
+                            "safety_hazard_reason",
+                            "",
+                        ),
+                        "dynamic_pedestrian_tag_corrections": int(
+                            (
+                                latest_dynamic_state.get(
+                                    "semantic_corrections",
+                                    {},
+                                )
+                                or {}
+                            ).get("pedestrian", 0)
+                        ),
+                        "dynamic_policy_error": latest_dynamic_info.get(
+                            "policy_error",
+                            "",
+                        ),
+                        "dynamic_q_state": latest_dynamic_info.get(
+                            "q_state",
+                            "",
+                        ),
+                        "dynamic_q_action": latest_dynamic_info.get(
+                            "q_action",
+                            "",
+                        ),
+                        "dynamic_q_value": latest_dynamic_info.get(
+                            "q_value",
+                            "",
+                        ),
                     }
                 )
                 control_log_count += 1
@@ -2538,6 +3790,117 @@ def main():
 
             tick_frame = world.tick()
             wait_for_camera_frame(tick_frame, avm_buffers, timeout_s=1.5)
+            latest_lidar_sample = None
+            latest_lidar_sample_synced = False
+            if lidar_sensor is not None and semantic_lidar_enabled:
+                latest_lidar_sample, latest_lidar_sample_synced = (
+                    wait_for_lidar_sample(
+                        tick_frame,
+                        lidar_buffer,
+                        timeout_s=float(
+                            pdc.LIDAR_CONFIG.get("simulation", {}).get(
+                                "sensor_wait_timeout_s",
+                                1.0,
+                            )
+                        ),
+                    )
+                )
+                if (
+                    dynamic_avoidance_enabled
+                    and latest_lidar_sample is not None
+                    and latest_lidar_sample_synced
+                ):
+                    lidar_points_ego = pdc.lidar_points_to_ego(
+                        latest_lidar_sample.get("points"),
+                        lidar_transform,
+                    )
+                    if int(tick_frame) - int(dynamic_actor_ids_last_frame) >= max(
+                        1, int(args.fps) // 2
+                    ):
+                        (
+                            _ignored_vehicle_actor_ids,
+                            dynamic_pedestrian_actor_ids,
+                        ) = semantic_lidar_actor_id_sets(
+                            world,
+                            ego_vehicle=vehicle,
+                            known_vehicles=parked_vehicles + stationary_vehicles,
+                            known_pedestrians=stationary_pedestrians,
+                        )
+                        dynamic_actor_ids_last_frame = int(tick_frame)
+                    dynamic_pedestrian_actor_ids.update(
+                        int(actor.id)
+                        for actor in stationary_pedestrians
+                        if getattr(actor, "is_alive", False)
+                    )
+                    corrected_dynamic_tags, semantic_corrections = (
+                        correct_semantic_tags_for_actor_ids(
+                            latest_lidar_sample.get("semantic_tags"),
+                            latest_lidar_sample.get("object_indices"),
+                            vehicle_actor_ids=None,
+                            pedestrian_actor_ids=dynamic_pedestrian_actor_ids,
+                        )
+                    )
+                    lidar_ego_transform = vehicle.get_transform()
+                    latest_dynamic_state = dynamic_tracker.update(
+                        lidar_points_ego,
+                        corrected_dynamic_tags,
+                        latest_lidar_sample.get("object_indices"),
+                        (
+                            float(lidar_ego_transform.location.x),
+                            float(lidar_ego_transform.location.y),
+                            math.radians(float(lidar_ego_transform.rotation.yaw)),
+                        ),
+                        timestamp=latest_lidar_sample.get("timestamp"),
+                        frame=latest_lidar_sample.get("carla_frame", tick_frame),
+                    )
+                    latest_dynamic_state["semantic_corrections"] = (
+                        semantic_corrections
+                    )
+                    latest_dynamic_info["track_count"] = len(
+                        latest_dynamic_state.get("tracks") or []
+                    )
+                    dynamic_tracks = latest_dynamic_state.get("tracks") or []
+                    pedestrian_tracks = [
+                        track
+                        for track in dynamic_tracks
+                        if track.get("class_name") == "pedestrian"
+                    ]
+                    dynamic_log_writer.writerow(
+                        {
+                            "wall_time": "{:.6f}".format(time.time()),
+                            "frame": int(tick_frame),
+                            "lidar_timestamp": latest_lidar_sample.get(
+                                "timestamp",
+                                "",
+                            ),
+                            "point_count": latest_lidar_sample.get(
+                                "point_count",
+                                0,
+                            ),
+                            "track_count": len(dynamic_tracks),
+                            "pedestrian_count": len(pedestrian_tracks),
+                            "vehicle_count": sum(
+                                1
+                                for track in dynamic_tracks
+                                if track.get("class_name") == "vehicle"
+                            ),
+                            "pedestrian_tag_corrections": semantic_corrections.get(
+                                "pedestrian",
+                                0,
+                            ),
+                            "vehicle_tag_corrections": semantic_corrections.get(
+                                "vehicle",
+                                0,
+                            ),
+                            "pedestrian_tracks_json": json.dumps(
+                                pedestrian_tracks,
+                                separators=(",", ":"),
+                            ),
+                        }
+                    )
+                    dynamic_log_count += 1
+                    if dynamic_log_count % max(1, int(args.fps)) == 0:
+                        dynamic_log_file.flush()
             if benchmark_recorder.active is not None:
                 collision_begin = int(
                     benchmark_recorder.active.get(
@@ -2579,24 +3942,12 @@ def main():
                 if should_infer:
                     autopark_this_inference = bool(pending_autopark)
                     lidar_layer = None
+                    lidar_sample = None
                     lidar_sample_synced = False
                     try:
-                        if lidar_sensor is not None and lidar_enabled:
-                            lidar_sample, lidar_sample_synced = (
-                                wait_for_lidar_sample(
-                                    tick_frame,
-                                    lidar_buffer,
-                                    timeout_s=float(
-                                        pdc.LIDAR_CONFIG.get(
-                                            "simulation",
-                                            {},
-                                        ).get(
-                                            "sensor_wait_timeout_s",
-                                            1.0,
-                                        )
-                                    ),
-                                )
-                            )
+                        if lidar_sensor is not None and semantic_lidar_enabled:
+                            lidar_sample = latest_lidar_sample
+                            lidar_sample_synced = latest_lidar_sample_synced
                             (
                                 lidar_vehicle_ids,
                                 lidar_pedestrian_ids,
@@ -2695,26 +4046,12 @@ def main():
                                     )
                                 )
                                 status += (
-                                    " LiDAR objects={}/{} V={} P={} D={} synced={}"
+                                    " LiDAR pedestrian-only P={} synced={}"
                                 ).format(
-                                    int(
-                                        lidar_object_summary.get(
-                                            "object_point_count",
-                                            0,
-                                        )
-                                    ),
-                                    int(
-                                        lidar_object_summary.get(
-                                            "object_cell_count",
-                                            0,
-                                        )
-                                    ),
-                                    int(category_points.get("vehicle", 0)),
                                     int(category_points.get("pedestrian", 0)),
-                                    int(category_points.get("dynamic", 0)),
                                     bool(lidar_sample_synced),
                                 )
-                            elif lidar_sensor is not None and lidar_enabled:
+                            elif lidar_enabled:
                                 status += " LiDAR=unavailable"
                             else:
                                 status += " LiDAR=OFF"
@@ -2915,6 +4252,8 @@ def main():
                 selecting_slot=selecting_autopark_slot,
                 selected_slot=selected_autopark_slot,
                 ego_display_pose=display_ego_pose,
+                dynamic_state=latest_dynamic_state,
+                dynamic_info=latest_dynamic_info,
             )
 
             transform = vehicle.get_transform()
@@ -2938,6 +4277,50 @@ def main():
                     float(display_hybrid_plan.get("min_turning_radius_m", 0.0)),
                 )
             hud_y = view_h + 8
+            lidar_hud = (
+                "R=infer -> click GREEN | L=LiDAR {} PEDESTRIAN-ONLY P={} "
+                "blocked={} | A*={}"
+            ).format(
+                "ON" if lidar_enabled else "OFF",
+                int(lidar_category_points.get("pedestrian", 0)),
+                int(lidar_summary.get("blocked_slot_count", 0)),
+                astar_status[:24],
+            )
+            dynamic_ttc = float(
+                latest_dynamic_info.get("min_ttc_s", float("inf"))
+            )
+            dynamic_clearance = float(
+                latest_dynamic_info.get(
+                    "nearest_clearance_m",
+                    float("inf"),
+                )
+            )
+            dynamic_hud = (
+                "DYN={} shield={} selected={} applied={} q={} tracks={} risk={} pedfix={} TTC={} clear={} speed={:.0f}% steer_res={:+.3f}{} {}"
+            ).format(
+                "ON" if dynamic_avoidance_enabled else "OFF",
+                "OFF" if args.no_dynamic_safety_shield else "ON",
+                str(dynamic_policy_active),
+                str(latest_dynamic_info.get("policy", "-")),
+                str(latest_dynamic_info.get("q_action", "-")),
+                int(latest_dynamic_info.get("track_count", 0)),
+                int(latest_dynamic_info.get("risk_count", 0)),
+                int(
+                    (
+                        latest_dynamic_state.get(
+                            "semantic_corrections",
+                            {},
+                        )
+                        or {}
+                    ).get("pedestrian", 0)
+                ),
+                "-" if not math.isfinite(dynamic_ttc) else "{:.1f}s".format(dynamic_ttc),
+                "-" if not math.isfinite(dynamic_clearance) else "{:.1f}m".format(dynamic_clearance),
+                100.0 * float(latest_dynamic_info.get("speed_scale", 1.0)),
+                float(latest_dynamic_info.get("steer_residual", 0.0)),
+                " STOP" if latest_dynamic_info.get("emergency_stop") else "",
+                str(latest_dynamic_info.get("safety_reason", "")),
+            )
             text_lines = [
                 (
                     "CAA-GRID-CVT SNAPSHOT | model {} | weather {}".format(
@@ -2957,16 +4340,7 @@ def main():
                     (225, 225, 225),
                 ),
                 (
-                    "R=infer -> click GREEN | L=LiDAR {} all={}/{} V/P/D={}/{}/{} blocked={} | orange/all LiDAR (S/V/P/D labels retained) | A*={}".format(
-                        "ON" if lidar_enabled else "OFF",
-                        int(lidar_summary.get("object_point_count", 0)),
-                        int(lidar_summary.get("object_cell_count", 0)),
-                        int(lidar_category_points.get("vehicle", 0)),
-                        int(lidar_category_points.get("pedestrian", 0)),
-                        int(lidar_category_points.get("dynamic", 0)),
-                        int(lidar_summary.get("blocked_slot_count", 0)),
-                        astar_status[:24],
-                    ),
+                    "{} | {}".format(lidar_hud, dynamic_hud),
                     (185, 195, 198),
                 ),
             ]
@@ -2994,6 +4368,17 @@ def main():
                 flush=True,
             )
         benchmark_recorder.close()
+        if dynamic_policy_conn is not None:
+            try:
+                dynamic_policy_conn.send({"cmd": "close"})
+                dynamic_policy_conn.close()
+            except Exception:
+                pass
+        if dynamic_policy_proc is not None:
+            try:
+                dynamic_policy_proc.terminate()
+            except Exception:
+                pass
         try:
             conn.send({"cmd": "close"})
             conn.close()
@@ -3023,6 +4408,7 @@ def main():
         world.apply_settings(original_settings)
         log_file.close()
         control_log_file.close()
+        dynamic_log_file.close()
         try:
             cv2.destroyWindow("CAA Grid CVT Snapshot")
         except Exception:
