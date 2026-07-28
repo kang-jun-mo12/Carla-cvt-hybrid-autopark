@@ -1,8 +1,8 @@
 # CARLA Model 5 CVT + Q-learning 자동주차
 
-CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 차량을 찾고, 사용자가 고른 주차칸까지 Hybrid A* 경로를 만들어 자동으로 주차하는 프로젝트입니다. 주차 도중에는 Semantic LiDAR로 보행자를 매 프레임 추적하고, tabular Q-learning이 기존 주차 제어를 계속 통과시킬지 즉시 정지시킬지를 결정합니다.
+CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 차량을 찾고, 사용자가 고른 주차칸까지 Hybrid A* 경로를 만들어 자동으로 주차하는 프로젝트입니다. 주차 도중에는 Semantic LiDAR로 보행자를 매 프레임 추적하고, tabular Q-learning이 Hybrid A* 주차 제어를 통과시킬지 즉시 정지시킬지를 결정합니다.
 
-현재 공개 추론기는 **CVT Model 5 하나**와 **Q-learning `normal/stop` 정책 하나**만 사용합니다. 예전 모델 선택 기능, 다중 행동 Q-learning, 규칙 기반 TTC safety shield는 현재 추론 경로에 없습니다.
+현재 공개 추론기는 **CVT Model 5**와 **Q-learning `normal/stop` 정책**으로 구성됩니다.
 
 ![현재 Model 5 + Hybrid A* + Q-learning STOP 실제 실행 화면](docs/assets/live_qlearning_stop_gate.png)
 
@@ -28,7 +28,7 @@ CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 
 4. Hybrid A*가 차량 크기와 장애물 점유를 확인해 주차 경로를 만듭니다.
 5. 차량이 경로를 따라 전진·후진하며 슬롯 안으로 들어갑니다.
 6. 매 LiDAR 프레임마다 보행자를 추적하고 Q-table을 조회합니다.
-7. Q가 `stop`을 선택하면 즉시 완전 제동하고, 다시 `normal` 상태가 되면 기존 주차 제어를 이어갑니다.
+7. Q가 `stop`을 선택하면 즉시 완전 제동하고, 다시 `normal` 상태가 되면 Hybrid A* 주차 제어를 이어갑니다.
 
 ## 전체 파이프라인
 
@@ -82,7 +82,7 @@ flowchart LR
 
 Hybrid A*는 점 하나만 움직이는 것이 아니라 Tesla Model 3의 길이, 폭, wheelbase, 최대 조향각을 반영한 차량 몸체로 충돌을 검사합니다. 경로 끝에는 주차칸 중심으로 곧게 후진하는 terminal dock을 붙입니다. 실행 중에는 경로를 현재 ego 좌표로 다시 투영하고 `TRACK → INSERT → ALIGN → STOP` 순서로 정밀하게 마무리합니다.
 
-주차 완료는 마지막 점에 가까워졌다는 이유로 바로 선언하지 않습니다. 위치·종방향·횡방향·yaw·저속 조건을 8 tick 연속 만족해야 종료하며, 실제 조향이 시작된 뒤의 wall-clock 시간 제한은 제거되어 마지막 정렬 전에 강제로 끝나지 않습니다.
+주차 완료는 마지막 점에 가까워졌다는 이유로 바로 선언하지 않습니다. 위치·종방향·횡방향·yaw·저속 조건을 8 tick 연속 만족해야 종료하며, 실제 조향이 시작된 뒤에는 최종 정렬 조건을 만족할 때까지 추종을 계속합니다.
 
 ## 어떻게 구현했나
 
@@ -124,12 +124,12 @@ Semantic tag와 actor ID는 CARLA 시뮬레이터 메타데이터입니다. 따�
 
 ### Q-learning Stop Gate
 
-현재 Q-learning은 우회 경로와 조향을 만들지 않습니다. 기존 Hybrid A* 제어를 통과시키거나 완전히 멈추게 하는 두 행동만 갖습니다.
+현재 Q-learning은 Hybrid A* 기본 제어의 진행 여부를 결정하는 이진 stop gate입니다.
 
 | 행동 | 뜻 | 차량에 적용되는 제어 |
 |---|---|---|
-| `normal` | 강화학습이 개입하지 않음 | 기존 throttle·steer·brake 유지 |
-| `stop` | 정지 게이트 닫힘 | `throttle=0`, `brake=1.0`, 기존 steer 유지 |
+| `normal` | 강화학습이 개입하지 않음 | Hybrid A*의 throttle·steer·brake 유지 |
+| `stop` | 정지 게이트 닫힘 | `throttle=0`, `brake=1.0`, Hybrid A*의 steer 유지 |
 
 `17,280개 상태`는 차량 주변을 17,280개 좌표 칸으로 나눈 뜻이 아닙니다. TTC, 진행 방향 거리, 횡방향 위치와 움직임, ego 속도, 전진/후진, 여유 거리, 보행자 수를 구간화해 만든 **17,280가지 상황 조합**입니다.
 
@@ -159,7 +159,7 @@ Q(state, action) ← Q(state, action)
 
 핵심 보상은 위험한데 `stop`하면 `+8`, 위험한데 `normal`이면 `-18`, 안전한데 계속 `stop`하면 `-1`, 안전하게 `normal`이면 `+0.15`입니다. 그래서 무조건 멈추는 정책과 위험을 무시하는 정책을 모두 감점합니다. 자세한 상태 구간과 보상은 [Q-learning Stop Gate 문서](docs/Q_LEARNING_STOP_GATE_KR.md)에 정리되어 있습니다.
 
-Q 체크포인트가 없으면 추론기 시작을 중단합니다. 실행 중 Q 출력이 두 액션 형식과 다르면 다른 정책으로 바꾸지 않고 `brake=1.0`의 fail-closed 정지를 적용합니다.
+Q 체크포인트가 없으면 추론기 시작을 중단합니다. 실행 중 Q 출력이 두 액션 형식과 다르면 `brake=1.0`의 fail-closed 정지를 적용합니다.
 
 ## 학습 데이터
 
@@ -206,7 +206,7 @@ Clear, Cloudy, Wet, Rain과 Noon, Sunset, Night 조합을 포함하며 검증 sp
 | 성공 / 충돌 / timeout | **62.8% / 6.0% / 31.2%** |
 | 방문한 상태 | 1,807 / 17,280 |
 
-이 결과는 보행자 전용 합성 학습 환경의 500 episode 평가입니다. 우회 액션이 없어 보행자가 계속 경로를 막으면 안전하게 멈춘 채 timeout이 될 수 있습니다. 실제 실행 화면과 영상은 CARLA 통합이 작동한다는 사례이고, 위 합성 수치를 CARLA 안전 성능으로 그대로 해석하면 안 됩니다.
+이 결과는 보행자 전용 합성 학습 환경의 500 episode 평가입니다. 보행자가 계속 경로를 막아 `stop` 상태가 유지되면 timeout이 될 수 있습니다. 실제 실행 화면과 영상은 CARLA 통합이 작동한다는 사례이고, 위 합성 수치를 CARLA 안전 성능으로 그대로 해석하면 안 됩니다.
 
 ### 자동 테스트와 로그
 
@@ -333,12 +333,10 @@ start_latest.ps1                          권장 실행 진입점
 
 ## 현재 한계
 
-- Q-learning 행동은 `normal/stop`뿐이므로 보행자를 돌아서 우회하지 못합니다.
 - 보행자가 경로를 계속 막으면 차량도 정지 상태를 유지할 수 있습니다.
 - 보행자 예측은 일정 속도 모델이므로 급가속과 갑작스러운 방향 전환 의도를 예측하지 않습니다.
 - Q-table은 17,280개 상태 중 1,807개를 학습에서 방문했습니다. 미방문 상태와 sim-to-real 차이가 남아 있습니다.
 - Semantic LiDAR의 class와 actor ID는 CARLA 메타데이터이므로 실제 차량 적용에는 별도 3D 보행자 검출기가 필요합니다.
-- 별도 규칙 기반 safety shield가 없으므로 Q-learning의 오판이 제어에 직접 반영됩니다.
 - 이 저장소는 CARLA 연구·검증용이며 실제 차량의 안전 운용을 보장하지 않습니다.
 
 ## 상세 문서
