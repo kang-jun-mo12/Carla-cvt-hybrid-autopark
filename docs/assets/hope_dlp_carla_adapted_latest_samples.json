@@ -1,0 +1,122 @@
+[
+  {
+    "title": "Easy - short aligned approach",
+    "seed": 1193,
+    "scenario_id": "dlp-carla-244-d340929786",
+    "dlp_case_id": 244,
+    "start_candidate_id": 33,
+    "start_distance_m": 6.8438431907483865,
+    "relative_yaw_deg": 1.046451540447992,
+    "retained_carla_vehicle_count": 60,
+    "slot_m": [
+      5.0,
+      2.55
+    ],
+    "ego_m": [
+      4.7917795,
+      2.16345
+    ],
+    "source": "hope_dlp_carla_adapted",
+    "route_precomputed": false
+  },
+  {
+    "title": "Medium - close turning approach",
+    "seed": 14,
+    "scenario_id": "dlp-carla-37-9bdcd4b6a0",
+    "dlp_case_id": 37,
+    "start_candidate_id": 83,
+    "start_distance_m": 11.185045914990875,
+    "relative_yaw_deg": 74.43835766423828,
+    "retained_carla_vehicle_count": 44,
+    "slot_m": [
+      5.0,
+      2.55
+    ],
+    "ego_m": [
+      4.7917795,
+      2.16345
+    ],
+    "source": "hope_dlp_carla_adapted",
+    "route_precomputed": false
+  },
+  {
+    "title": "Medium/Hard - short opposite heading",
+    "seed": 5,
+    "scenario_id": "dlp-carla-166-ea059f8b5e",
+    "dlp_case_id": 166,
+    "start_candidate_id": 15,
+    "start_distance_m": 13.5417559433643,
+    "relative_yaw_deg": 178.08810578220334,
+    "retained_carla_vehicle_count": 53,
+    "slot_m": [
+      5.0,
+      2.55
+    ],
+    "ego_m": [
+      4.7917795,
+      2.16345
+    ],
+    "source": "hope_dlp_carla_adapted",
+    "route_precomputed": false
+  },
+  {
+    "title": "Hard - dense 90-degree approach",
+    "seed": 130,
+    "scenario_id": "dlp-carla-179-c55fa40352",
+    "dlp_case_id": 179,
+    "start_candidate_id": 29,
+    "start_distance_m": 26.56821587262938,
+    "relative_yaw_deg": 88.0461500856925,
+    "retained_carla_vehicle_count": 99,
+    "slot_m": [
+      5.0,
+      2.55
+    ],
+    "ego_m": [
+      4.7917795,
+      2.16345
+    ],
+    "source": "hope_dlp_carla_adapted",
+    "route_precomputed": false
+  },
+  {
+    "title": "Hard - long dense approach",
+    "seed": 29,
+    "scenario_id": "dlp-carla-231-480e09d9be",
+    "dlp_case_id": 231,
+    "start_candidate_id": 3,
+    "start_distance_m": 31.13905609238908,
+    "relative_yaw_deg": 86.18712789374237,
+    "retained_carla_vehicle_count": 88,
+    "slot_m": [
+      5.0,
+      2.55
+    ],
+    "ego_m": [
+      4.7917795,
+      2.16345
+    ],
+    "source": "hope_dlp_carla_adapted",
+    "route_precomputed": false
+  },
+  {
+    "title": "Extreme - dense opposite heading",
+    "seed": 22,
+    "scenario_id": "dlp-carla-191-4da6226510",
+    "dlp_case_id": 191,
+    "start_candidate_id": 49,
+    "start_distance_m": 23.31123394107556,
+    "relative_yaw_deg": 175.06470537054489,
+    "retained_carla_vehicle_count": 96,
+    "slot_m": [
+      5.0,
+      2.55
+    ],
+    "ego_m": [
+      4.7917795,
+      2.16345
+    ],
+    "source": "hope_dlp_carla_adapted",
+    "route_precomputed": false
+  }
+]

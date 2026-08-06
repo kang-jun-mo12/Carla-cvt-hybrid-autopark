@@ -1,0 +1,79 @@
+{
+  "paper": "Adapting Reinforcement Learning for Path Planning in Constrained Parking Scenarios",
+  "paper_id": "arXiv:2601.22545v1",
+  "implementation_status": "paper-grounded reproduction; official training code is not public",
+  "action_space": {
+    "chunk_length": 4,
+    "time_step_s": 0.1,
+    "steering_delta_deg": [-8.0, 0.0, 8.0],
+    "signed_speed_mps": [-0.8, 0.0, 0.8],
+    "primitive_count_without_idle": 8,
+    "policy_space": "MultiDiscrete([8, 8, 8, 8])"
+  },
+  "reward": {
+    "goal": 3.0,
+    "collision": -3.0,
+    "out_of_bounds": -3.0,
+    "direction_change": -0.01,
+    "idle": -0.2,
+    "time": -0.01,
+    "goal_position_tolerance_m": 0.2,
+    "goal_heading_tolerance_deg": 3.0
+  },
+  "ppo": {
+    "learning_rate": 0.0003,
+    "batch_size": 256,
+    "n_epochs": 10,
+    "gamma": 1.0,
+    "entropy_coefficient": 0.001,
+    "rollout_steps_reproduction_choice": 1024
+  },
+  "curriculum": [
+    {"stage": 1, "distance_m": 1.6, "heading_range_deg": 18.0, "inherit_rollout_heading": true, "max_episode_steps": 100},
+    {"stage": 2, "distance_m": 4.8, "heading_range_deg": 52.0, "inherit_rollout_heading": true, "max_episode_steps": 200},
+    {"stage": 3, "distance_m": 6.4, "heading_range_deg": 57.0, "inherit_rollout_heading": false, "max_episode_steps": 400},
+    {"stage": 4, "distance_m": 8.0, "heading_range_deg": 90.0, "inherit_rollout_heading": false, "max_episode_steps": 400},
+    {"stage": 5, "distance_m": 8.0, "heading_range_deg": 120.0, "inherit_rollout_heading": false, "max_episode_steps": 800},
+    {"stage": 6, "distance_m": 9.6, "heading_range_deg": 120.0, "inherit_rollout_heading": false, "max_episode_steps": 800},
+    {"stage": 7, "distance_m": 12.8, "heading_range_deg": 180.0, "inherit_rollout_heading": false, "max_episode_steps": 800},
+    {"stage": 8, "use_logged_start": true, "max_episode_steps": 1000}
+  ],
+  "paper_vehicle": {
+    "wheel_base_m": 3.0,
+    "length_m": 4.95,
+    "width_m": 2.0,
+    "rear_overhang_m": 1.025,
+    "max_steer_deg": 32.0,
+    "corner_crop_longitudinal_m": 0.3,
+    "corner_crop_lateral_m": 0.2
+  },
+  "carla_transfer_vehicle": {
+    "blueprint": "vehicle.tesla.model3",
+    "wheel_base_m": 3.004647,
+    "length_m": 4.7917795,
+    "width_m": 2.16345,
+    "rear_axle_to_center_m": 1.41563697,
+    "max_bicycle_steer_deg": 56.206763
+  },
+  "observation_reproduction_choice": {
+    "horizon_m": 25.0,
+    "max_obstacle_points": 1024,
+    "ego_shape": [4],
+    "target_shape": [4],
+    "obstacle_shape": [1024, 2],
+    "feature_extractor": "ego-query cross-attention over obstacle keys/values, concatenated with target encoding",
+    "hidden_dim": 128,
+    "attention_dim": 128,
+    "attention_heads": 4,
+    "features_dim": 256
+  },
+  "not_published_by_authors": [
+    "full PPO/Gym training code",
+    "exact MLP widths and attention dimensions",
+    "PPO rollout buffer length",
+    "timesteps allocated to each curriculum stage",
+    "exact out-of-bounds rule",
+    "exact target-outward rollout sampling implementation"
+  ]
+}
+

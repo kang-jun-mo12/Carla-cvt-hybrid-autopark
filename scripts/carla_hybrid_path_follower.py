@@ -68,6 +68,19 @@ class FollowerConfig:
     deviation_min_speed_factor: float = 0.45
     minimum_tracking_speed_kmh: float = 1.15
     terminal_minimum_speed_kmh: float = 0.95
+    hope_precision_speed_kmh: float = 0.85
+    hope_precision_lookahead_m: float = 0.22
+    hope_precision_position_tolerance_m: float = 0.16
+    hope_precision_lateral_tolerance_m: float = 0.10
+    hope_precision_longitudinal_tolerance_m: float = 0.16
+    hope_precision_actor_lateral_tolerance_m: float = 0.12
+    hope_precision_actor_longitudinal_tolerance_m: float = 0.20
+    hope_precision_yaw_tolerance_deg: float = 2.5
+    hope_rs_straight_speed_cap_kmh: float = 6.0
+    hope_rs_full_steer_speed_cap_kmh: float = 3.2
+    hope_rs_lookahead_max_m: float = 0.90
+    hope_rs_path_error_slowdown_start_m: float = 0.12
+    hope_rs_path_error_slowdown_gain: float = 1.8
     gear_hold_ticks: int = 4
     tracking_frame: str = "rolling_bev"
 
@@ -357,8 +370,8 @@ class HybridPathFollower:
         return float(total)
 
     @staticmethod
-    def _stop_control(reverse, message, hand_brake=False):
-        return {
+    def _stop_control(reverse, message, hand_brake=False, **diagnostics):
+        result = {
             "throttle": 0.0,
             "brake": 1.0,
             "steer": 0.0,
@@ -366,6 +379,8 @@ class HybridPathFollower:
             "hand_brake": bool(hand_brake),
             "status": str(message),
         }
+        result.update(diagnostics)
+        return result
 
     @staticmethod
     def _point_in_polygon(point, polygon):
@@ -402,6 +417,25 @@ class HybridPathFollower:
             float(self.specs.get("rear_axle_y", 0.000002)),
             0.0,
         )
+        source_plan = self.source_plan or {}
+        terminal_dock = source_plan.get("terminal_dock") or {}
+        hope_precision_tail = bool(
+            str(source_plan.get("planner_algorithm", "")) == "hope_sac"
+            and source_plan.get("live_closed_loop")
+            and str(source_plan.get("live_mode", "")) == "rs"
+            and terminal_dock.get("arrival_gate_reached")
+            and terminal_dock.get("precision_tail_appended")
+        )
+        hope_rs_tracking = bool(
+            str(source_plan.get("planner_algorithm", "")) == "hope_sac"
+            and source_plan.get("live_closed_loop")
+            and str(source_plan.get("live_mode", "")) == "rs"
+        )
+        precision_tail_start_index = int(
+            terminal_dock.get("precision_tail_start_index")
+            if terminal_dock.get("precision_tail_start_index") is not None
+            else len(states)
+        )
         segment = self.segments[self.segment_index]
         direction = int(segment["direction"])
         nearest, path_error = self._nearest_index(rear, segment, states)
@@ -415,13 +449,86 @@ class HybridPathFollower:
             math.degrees(wrap_pi(float(segment_end[2]) - rear[2]))
         )
         last_segment = self.segment_index == len(self.segments) - 1
-        if (
+        precision_tail_segment = bool(
+            hope_precision_tail
+            and int(segment["end"]) >= precision_tail_start_index
+        )
+        cusp_position_tolerance_m = (
+            min(float(self.active_cusp_position_tolerance_m), 0.035)
+            if precision_tail_segment
+            else float(self.active_cusp_position_tolerance_m)
+        )
+        cusp_yaw_tolerance_deg = (
+            min(float(self.active_cusp_yaw_tolerance_deg), 0.75)
+            if precision_tail_segment
+            else float(self.active_cusp_yaw_tolerance_deg)
+        )
+        end_dx = float(segment_end[0]) - rear[0]
+        end_dy = float(segment_end[1]) - rear[1]
+        end_c = math.cos(float(segment_end[2]))
+        end_s = math.sin(float(segment_end[2]))
+        segment_end_along_m = float(
+            direction * (end_c * end_dx + end_s * end_dy)
+        )
+        cusp_overshoot_threshold_m = -(
+            0.015 if precision_tail_segment else 0.05
+        )
+        cusp_overshot = bool(
+            not last_segment
+            and hope_rs_tracking
+            and nearest >= max(int(segment["start"]), int(segment["end"]) - 1)
+            and segment_end_along_m < cusp_overshoot_threshold_m
+        )
+        cusp_nominal_ready = bool(
             not last_segment
             and end_distance
-            <= float(self.active_cusp_position_tolerance_m)
+            <= cusp_position_tolerance_m
             and end_yaw_error_deg
-            <= float(self.active_cusp_yaw_tolerance_deg)
-        ):
+            <= cusp_yaw_tolerance_deg
+        )
+        cusp_overshoot_ready = bool(
+            cusp_overshot
+            and end_distance <= (0.16 if precision_tail_segment else 0.85)
+            and end_yaw_error_deg
+            <= (2.0 if precision_tail_segment else 15.0)
+        )
+        if cusp_overshot and not cusp_nominal_ready:
+            self.message = (
+                "RS cusp passed; braking end={:.2f}m along={:.2f}m "
+                "yaw={:.1f}deg"
+            ).format(
+                end_distance,
+                segment_end_along_m,
+                end_yaw_error_deg,
+            )
+            if float(speed_kmh) > 0.35:
+                return self._stop_control(
+                    direction < 0,
+                    self.message,
+                    phase="RS_CUSP_BRAKE",
+                    path_error_m=float(path_error),
+                    segment_end_distance_m=float(end_distance),
+                    segment_end_along_m=float(segment_end_along_m),
+                    cusp_overshot=True,
+                )
+            if not cusp_overshoot_ready:
+                self.cancel(
+                    "AUTO ABORT: RS cusp overshoot requires fresh HOPE plan "
+                    "end={:.2f}m yaw={:.1f}deg".format(
+                        end_distance,
+                        end_yaw_error_deg,
+                    )
+                )
+                return self._stop_control(
+                    direction < 0,
+                    self.message,
+                    phase="RS_CUSP_REPLAN",
+                    path_error_m=float(path_error),
+                    segment_end_distance_m=float(end_distance),
+                    segment_end_along_m=float(segment_end_along_m),
+                    cusp_overshot=True,
+                )
+        if cusp_nominal_ready or cusp_overshoot_ready:
             next_direction = int(self.segments[self.segment_index + 1]["direction"])
             if float(speed_kmh) > 0.35:
                 self.message = "stopping for gear change"
@@ -444,15 +551,35 @@ class HybridPathFollower:
         final_heading_error = wrap_pi(float(final[2]) - rear[2])
         final_yaw_error = abs(math.degrees(final_heading_error))
         remaining = self._remaining_distance(nearest, int(segment["end"]), states)
+        live_policy_horizon = bool(
+            source_plan.get("live_closed_loop")
+            and str(source_plan.get("live_mode", "")) == "policy"
+        )
         target_polygon = self._current_bev_target(vehicle_transform)
         completion_tolerance_m = (
             float(self.config.final_position_tolerance_m)
             if len(target_polygon) >= 3
             else min(0.30, float(self.config.final_position_tolerance_m))
         )
-        final_progress_ready = remaining <= max(0.45, completion_tolerance_m)
+        if hope_precision_tail:
+            completion_tolerance_m = min(
+                completion_tolerance_m,
+                float(self.config.hope_precision_position_tolerance_m),
+            )
+        final_progress_ready = remaining <= max(
+            0.22 if hope_precision_tail else 0.45,
+            completion_tolerance_m,
+        )
         final_position_ready = final_distance <= completion_tolerance_m
-        final_yaw_ready = final_yaw_error <= float(self.config.final_yaw_tolerance_deg)
+        final_yaw_tolerance_deg = (
+            min(
+                float(self.config.final_yaw_tolerance_deg),
+                float(self.config.hope_precision_yaw_tolerance_deg),
+            )
+            if hope_precision_tail
+            else float(self.config.final_yaw_tolerance_deg)
+        )
+        final_yaw_ready = final_yaw_error <= final_yaw_tolerance_deg
         final_dx = float(final[0]) - rear[0]
         final_dy = float(final[1]) - rear[1]
         final_c = math.cos(float(final[2]))
@@ -463,11 +590,24 @@ class HybridPathFollower:
         final_lateral_error = abs(
             -final_s * final_dx + final_c * final_dy
         )
+        final_lateral_tolerance_m = float(self.config.final_lateral_tolerance_m)
+        final_longitudinal_tolerance_m = float(
+            self.config.final_longitudinal_tolerance_m
+        )
+        if hope_precision_tail:
+            final_lateral_tolerance_m = min(
+                final_lateral_tolerance_m,
+                float(self.config.hope_precision_lateral_tolerance_m),
+            )
+            final_longitudinal_tolerance_m = min(
+                final_longitudinal_tolerance_m,
+                float(self.config.hope_precision_longitudinal_tolerance_m),
+            )
         final_axis_ready = (
             final_lateral_error
-            <= float(self.config.final_lateral_tolerance_m)
+            <= final_lateral_tolerance_m
             and final_longitudinal_error
-            <= float(self.config.final_longitudinal_tolerance_m)
+            <= final_longitudinal_tolerance_m
         )
         # The planner tracks the rear axle, while the public benchmark scores
         # the CARLA actor origin.  At an allowed non-zero yaw error the
@@ -491,11 +631,26 @@ class HybridPathFollower:
         final_actor_lateral_error = abs(
             -final_s * goal_actor_x + final_c * goal_actor_y
         )
+        final_actor_lateral_tolerance_m = float(
+            self.config.final_actor_lateral_tolerance_m
+        )
+        final_actor_longitudinal_tolerance_m = float(
+            self.config.final_actor_longitudinal_tolerance_m
+        )
+        if hope_precision_tail:
+            final_actor_lateral_tolerance_m = min(
+                final_actor_lateral_tolerance_m,
+                float(self.config.hope_precision_actor_lateral_tolerance_m),
+            )
+            final_actor_longitudinal_tolerance_m = min(
+                final_actor_longitudinal_tolerance_m,
+                float(self.config.hope_precision_actor_longitudinal_tolerance_m),
+            )
         final_actor_axis_ready = (
             final_actor_lateral_error
-            <= float(self.config.final_actor_lateral_tolerance_m)
+            <= final_actor_lateral_tolerance_m
             and final_actor_longitudinal_error
-            <= float(self.config.final_actor_longitudinal_tolerance_m)
+            <= final_actor_longitudinal_tolerance_m
         )
         actor_center = (
             float(self.specs.get("bbox_center_x", 0.0)),
@@ -546,7 +701,56 @@ class HybridPathFollower:
             return self._stop_control(direction < 0, self.message)
         self.final_settle_count = 0
 
-        terminal_zone = last_segment and remaining <= float(self.config.terminal_approach_distance_m)
+        final_along_m = float(
+            direction * (final_c * final_dx + final_s * final_dy)
+        )
+        final_overshot = bool(
+            hope_rs_tracking
+            and last_segment
+            and nearest >= max(int(segment["start"]), int(segment["end"]) - 1)
+            and final_along_m < -(0.025 if hope_precision_tail else 0.08)
+        )
+        if final_overshot:
+            self.message = (
+                "RS endpoint passed; braking pos={:.2f}m along={:.2f}m "
+                "yaw={:.1f}deg"
+            ).format(final_distance, final_along_m, final_yaw_error)
+            if float(speed_kmh) <= 0.35:
+                self.cancel(
+                    "AUTO ABORT: RS endpoint overshoot requires fresh HOPE plan "
+                    "pos={:.2f}m yaw={:.1f}deg".format(
+                        final_distance,
+                        final_yaw_error,
+                    )
+                )
+            return self._stop_control(
+                direction < 0,
+                self.message,
+                phase="RS_ENDPOINT_REPLAN" if self.aborted else "RS_ENDPOINT_BRAKE",
+                path_error_m=float(path_error),
+                segment_end_distance_m=float(end_distance),
+                segment_end_along_m=float(segment_end_along_m),
+                remaining_distance_m=float(remaining),
+                final_along_m=float(final_along_m),
+            )
+
+        # A live HOPE policy decision contains only the next 0.5 seconds of
+        # motion.  Its final sample is a receding-horizon endpoint, not the
+        # parking goal.  Treating every such short horizon as the terminal
+        # docking segment suppresses the learned speed and overweights the
+        # endpoint heading.  Once HOPE switches to a Reeds-Shepp suffix the
+        # normal terminal controller is intentionally restored.
+        terminal_zone = bool(
+            not live_policy_horizon
+            and last_segment
+            and remaining
+            <= float(self.config.terminal_approach_distance_m)
+        )
+        hope_precision_active = bool(
+            hope_precision_tail
+            and nearest >= precision_tail_start_index
+            and final_distance <= 0.55
+        )
         cusp_alignment_zone = bool(
             not last_segment and remaining <= 0.80
         )
@@ -565,10 +769,20 @@ class HybridPathFollower:
             float(self.config.lookahead_min_m),
             float(self.config.lookahead_max_m),
         )
-        if terminal_zone:
+        if hope_precision_active:
+            lookahead = min(
+                lookahead,
+                float(self.config.hope_precision_lookahead_m),
+            )
+        elif terminal_zone:
             lookahead = min(lookahead, float(self.config.terminal_lookahead_m))
-        elif cusp_alignment_zone:
+        if cusp_alignment_zone:
             lookahead = min(lookahead, 0.35)
+        elif hope_rs_tracking and not terminal_zone:
+            lookahead = min(
+                lookahead,
+                float(self.config.hope_rs_lookahead_max_m),
+            )
         target_index = self._lookahead_index(nearest, segment, lookahead, states)
         target = states[target_index]
         local_x, local_y = _world_to_local(target[:2], rear)
@@ -576,7 +790,22 @@ class HybridPathFollower:
         pursuit = math.atan2(2.0 * self.wheel_base * local_y, distance_sq)
         heading_error = wrap_pi(float(target[2]) - rear[2])
         planned_steer = float(target[4]) if len(target) >= 5 else 0.0
-        if terminal_zone:
+        if live_policy_horizon:
+            # Preserve the original HOPE action over this short receding
+            # horizon while retaining enough pursuit feedback for CARLA's
+            # dynamic vehicle to follow the kinematic training trajectory.
+            pursuit_gain = 0.62
+            planned_steer_gain = 0.30
+            heading_gain = 0.28
+        elif hope_precision_active:
+            # This branch is reachable only after HOPE's 95% overlap gate and
+            # after progress enters the appended exact-goal tail.  It remains
+            # active through the tail's tightly bounded gear changes.  No
+            # earlier path sample is slowed or redirected by this controller.
+            pursuit_gain = 0.48
+            planned_steer_gain = 0.42
+            heading_gain = 2.20
+        elif terminal_zone:
             # Enter the straight docking corridor aligned.  Position-only
             # pursuit can otherwise reach the staging point with a large yaw
             # error that a straight reverse segment cannot remove.
@@ -592,6 +821,10 @@ class HybridPathFollower:
             pursuit_gain = 0.30
             planned_steer_gain = 0.08
             heading_gain = 2.20
+        elif hope_rs_tracking:
+            pursuit_gain = 0.82
+            planned_steer_gain = 0.28
+            heading_gain = 0.55
         else:
             pursuit_gain = 0.72
             planned_steer_gain = 0.18
@@ -681,11 +914,45 @@ class HybridPathFollower:
         if not has_planned_speed:
             steer_ratio = abs(bicycle_steer) / max(1e-6, self.max_bicycle_steer)
             target_speed /= 1.0 + 1.6 * steer_ratio
+        hope_rs_speed_cap_kmh = None
+        if hope_rs_tracking and not hope_precision_active:
+            rs_steer_ratio = clamp(
+                max(abs(planned_steer), abs(bicycle_steer))
+                / max(1.0e-6, self.max_bicycle_steer),
+                0.0,
+                1.0,
+            )
+            hope_rs_speed_cap_kmh = (
+                float(self.config.hope_rs_straight_speed_cap_kmh)
+                + (
+                    float(self.config.hope_rs_full_steer_speed_cap_kmh)
+                    - float(self.config.hope_rs_straight_speed_cap_kmh)
+                )
+                * math.sqrt(rs_steer_ratio)
+            )
+            error_excess = max(
+                0.0,
+                float(path_error)
+                - float(self.config.hope_rs_path_error_slowdown_start_m),
+            )
+            hope_rs_speed_cap_kmh *= clamp(
+                1.0
+                - float(self.config.hope_rs_path_error_slowdown_gain)
+                * error_excess,
+                0.45,
+                1.0,
+            )
+            target_speed = min(target_speed, hope_rs_speed_cap_kmh)
         if terminal_zone:
             target_speed = min(target_speed, float(self.config.terminal_speed_kmh))
             if not final_yaw_ready:
                 target_speed = min(target_speed, float(self.config.terminal_alignment_speed_kmh))
-        minimum_speed_kmh = (
+        if hope_precision_active:
+            target_speed = min(
+                target_speed,
+                float(self.config.hope_precision_speed_kmh),
+            )
+        minimum_speed_kmh = 0.0 if live_policy_horizon else (
             float(
                 self.config.terminal_minimum_speed_kmh
                 if terminal_zone
@@ -811,7 +1078,9 @@ class HybridPathFollower:
                 throttle = min(throttle, 0.18)
             brake = 0.0
         phase = (
-            "ALIGN"
+            "HOPE_FINAL_ALIGN"
+            if hope_precision_active
+            else "ALIGN"
             if terminal_zone and not final_yaw_ready
             else "INSERT"
             if terminal_zone
@@ -862,6 +1131,15 @@ class HybridPathFollower:
             ),
             "steer_rate_limited": False,
             "reacquired": False,
+            "hope_precision_tail": bool(hope_precision_tail),
+            "hope_precision_active": bool(hope_precision_active),
+            "hope_rs_tracking": bool(hope_rs_tracking),
+            "hope_rs_speed_cap_kmh": hope_rs_speed_cap_kmh,
+            "remaining_distance_m": float(remaining),
+            "segment_end_distance_m": float(end_distance),
+            "segment_end_along_m": float(segment_end_along_m),
+            "cusp_overshot": bool(cusp_overshot),
+            "final_along_m": float(final_along_m),
         }
 
     def plan_in_current_ego(self, vehicle_transform):

@@ -1,0 +1,122 @@
+[
+  {
+    "title": "Normal vertical / bay",
+    "seed": 11,
+    "family": "procedural_normal",
+    "parking_type": "vertical",
+    "difficulty": "Normal",
+    "parking_space_m": 3.05844957096922,
+    "parking_space_range_m": [
+      3.01345,
+      3.3634500000000003
+    ],
+    "approach_clearance_m": 7.0,
+    "start_distance_m": 6.225720337954023,
+    "relative_yaw_deg": -92.81582340559031,
+    "obstacle_count": 10,
+    "parked_vehicle_count": 6,
+    "irregular_obstacle_count": 3,
+    "route_precomputed": false,
+    "source": "hope_tactics2d_procedural_carla_adapted"
+  },
+  {
+    "title": "Normal parallel",
+    "seed": 12,
+    "family": "procedural_normal",
+    "parking_type": "parallel",
+    "difficulty": "Normal",
+    "parking_space_m": 6.2321718247685745,
+    "parking_space_range_m": [
+      5.989724375,
+      6.489724375
+    ],
+    "approach_clearance_m": 4.5,
+    "start_distance_m": 5.99768430742877,
+    "relative_yaw_deg": -18.58408007945312,
+    "obstacle_count": 7,
+    "parked_vehicle_count": 2,
+    "irregular_obstacle_count": 4,
+    "route_precomputed": false,
+    "source": "hope_tactics2d_procedural_carla_adapted"
+  },
+  {
+    "title": "Complex vertical / bay",
+    "seed": 21,
+    "family": "procedural_complex",
+    "parking_type": "vertical",
+    "difficulty": "Complex",
+    "parking_space_m": 2.868228784628325,
+    "parking_space_range_m": [
+      2.56345,
+      3.01345
+    ],
+    "approach_clearance_m": 6.0,
+    "start_distance_m": 9.010710008140482,
+    "relative_yaw_deg": -99.72561029064046,
+    "obstacle_count": 8,
+    "parked_vehicle_count": 0,
+    "irregular_obstacle_count": 7,
+    "route_precomputed": false,
+    "source": "hope_tactics2d_procedural_carla_adapted"
+  },
+  {
+    "title": "Complex parallel",
+    "seed": 22,
+    "family": "procedural_complex",
+    "parking_type": "parallel",
+    "difficulty": "Complex",
+    "parking_space_m": 5.854859588738774,
+    "parking_space_range_m": [
+      5.6917795,
+      5.989724375
+    ],
+    "approach_clearance_m": 4.0,
+    "start_distance_m": 5.406989752170332,
+    "relative_yaw_deg": 28.91758333826646,
+    "obstacle_count": 10,
+    "parked_vehicle_count": 3,
+    "irregular_obstacle_count": 6,
+    "route_precomputed": false,
+    "source": "hope_tactics2d_procedural_carla_adapted"
+  },
+  {
+    "title": "Extreme parallel",
+    "seed": 31,
+    "family": "procedural_extreme",
+    "parking_type": "parallel",
+    "difficulty": "Extreme",
+    "parking_space_m": 5.52764402102332,
+    "parking_space_range_m": [
+      5.391779499999999,
+      5.6917795
+    ],
+    "approach_clearance_m": 3.5,
+    "start_distance_m": 3.5854738433060294,
+    "relative_yaw_deg": -16.236094382494304,
+    "obstacle_count": 15,
+    "parked_vehicle_count": 6,
+    "irregular_obstacle_count": 8,
+    "route_precomputed": false,
+    "source": "hope_tactics2d_procedural_carla_adapted"
+  },
+  {
+    "title": "Extreme parallel / dense variant",
+    "seed": 43,
+    "family": "procedural_extreme",
+    "parking_type": "parallel",
+    "difficulty": "Extreme",
+    "parking_space_m": 5.587469278810273,
+    "parking_space_range_m": [
+      5.391779499999999,
+      5.6917795
+    ],
+    "approach_clearance_m": 3.5,
+    "start_distance_m": 5.451730478172293,
+    "relative_yaw_deg": -10.7840572397623,
+    "obstacle_count": 6,
+    "parked_vehicle_count": 3,
+    "irregular_obstacle_count": 1,
+    "route_precomputed": false,
+    "source": "hope_tactics2d_procedural_carla_adapted"
+  }
+]

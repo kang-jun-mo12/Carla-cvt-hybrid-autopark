@@ -1,8 +1,8 @@
-# CARLA CVT + Hybrid A* + Q-learning 자동주차
+# CARLA CVT + Hybrid A* · HJBA* · Li-FTHA OCP · HOPE + Q-learning 자동주차
 
-CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 차량을 찾고, 사용자가 고른 주차칸까지 Hybrid A* 경로를 만들어 자동으로 주차하는 프로젝트입니다. 주차 도중에는 Semantic LiDAR로 보행자를 매 프레임 추적하고, tabular Q-learning이 Hybrid A* 주차 제어를 통과시킬지 즉시 정지시킬지를 결정합니다.
+CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 차량을 찾고, 사용자가 고른 주차칸까지 자동으로 주차하는 프로젝트입니다. 숫자키 `1`~`5`로 Hybrid A*, HJBA*, Li-FTHA 반복 OCP, RL-OGM, HOPE를 선택해 같은 조건에서 비교할 수 있습니다. 주차 도중에는 Semantic LiDAR로 보행자를 매 프레임 추적하고, tabular Q-learning이 현재 주차 제어를 통과시킬지 즉시 정지시킬지를 결정합니다.
 
-현재 공개 추론기는 **CVT Model 5**와 **Q-learning `normal/stop` 정책**으로 구성됩니다.
+현재 공개 추론기는 **전환 가능한 CVT Model 4/5**, **5개 주차 planner 모드**, **Q-learning `normal/stop` 정책**으로 구성됩니다.
 
 ![현재 Model 5 + Hybrid A* + Q-learning STOP 실제 실행 화면](docs/assets/live_qlearning_stop_gate.png)
 
@@ -14,7 +14,7 @@ CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 
 |---|---|---|
 | 주차 공간 인식 | RGB 카메라 4개 | Model 5가 주차칸과 차량을 ego-BEV 폴리곤으로 출력 |
 | 목표 선택 | 사용자가 초록색 빈 주차칸 클릭 | 주차칸 중심과 최종 차량 방향 결정 |
-| 경로 계획 | 선택 주차칸, 차량 제원, 내부 LiDAR 점유 | Hybrid A*가 전진·후진 경로와 최종 후진 진입 구간 생성 |
+| 경로 계획 | 선택 주차칸, 차량 제원, 내부 LiDAR 점유 | 선택한 Hybrid A*·HJBA*·Li-FTHA OCP·RL-OGM·HOPE가 전진·후진 경로 생성 |
 | 경로 추종 | 현재 차량 자세와 시간 경로 | 조향, 가속, 브레이크 기본 명령 생성 |
 | 보행자 추적 | 128채널 Semantic LiDAR | 보행자 위치·속도·이동 방향·TTC 추정 |
 | 동적 정지 판단 | 보행자 상태와 기본 주차 명령 | Q-learning이 `normal` 또는 `stop` 선택 |
@@ -22,13 +22,13 @@ CARLA `Town05` 주차장에서 전·후·좌·우 카메라로 빈 주차칸과 
 
 사용자 입장에서의 동작은 간단합니다.
 
-1. 추론기를 실행하고 `R`을 누릅니다.
+1. 추론기를 실행하고 `1`~`5` 중 하나로 planner를 고른 뒤 `R`을 누릅니다.
 2. Model 5가 4개 카메라를 읽어 빈 주차칸을 초록색으로 표시합니다.
 3. 원하는 초록 주차칸을 클릭합니다.
-4. Hybrid A*가 차량 크기와 장애물 점유를 확인해 주차 경로를 만듭니다.
+4. 선택한 planner가 차량 크기와 장애물 점유를 확인해 주차 경로를 만듭니다.
 5. 차량이 경로를 따라 전진·후진하며 슬롯 안으로 들어갑니다.
 6. 매 LiDAR 프레임마다 보행자를 추적하고 Q-table을 조회합니다.
-7. Q가 `stop`을 선택하면 즉시 완전 제동하고, 다시 `normal` 상태가 되면 Hybrid A* 주차 제어를 이어갑니다.
+7. Q가 `stop`을 선택하면 즉시 완전 제동하고, 다시 `normal` 상태가 되면 현재 경로 추종 제어를 이어갑니다.
 
 ## 전체 파이프라인
 
@@ -39,7 +39,7 @@ flowchart LR
     BEV --> CLICK["사용자가<br/>빈 슬롯 선택"]
 
     LIDAR["128채널<br/>Semantic LiDAR"] --> OCC["정적·차량<br/>내부 점유"]
-    CLICK --> PLAN["Hybrid A*<br/>+ 최종 후진 진입"]
+    CLICK --> PLAN["1 Hybrid A* · 2 HJBA* · 3 Li-FTHA OCP<br/>4 RL-OGM · 5 HOPE"]
     OCC --> PLAN
     PLAN --> FOLLOW["시간 경로 추종<br/>기본 차량 제어"]
 
@@ -75,6 +75,7 @@ flowchart LR
 | 자홍색 점·궤적 | LiDAR로 추적한 보행자의 현재·예측 위치 |
 | 주황색 화살표 | 프레임 간 LiDAR 중심점으로 추정한 보행자 이동 방향 |
 | `q=normal` / `q=stop` | 현재 상태에서 Q 값이 더 큰 행동 |
+| `Hybrid A*` / `HJBA*` / `Li-FTHA Iterative OCP` / `RL-OGM` / `HOPE` | 숫자키로 현재 선택한 경로 계획기 |
 
 ## 어떻게 구현했나
 
@@ -177,7 +178,23 @@ flowchart LR
 
 라이브 실행에서는 Python 3.11/CUDA worker가 Model 5를 계산하고, Python 3.7 CARLA 프로세스가 센서와 차량 제어를 담당합니다. 이 분리 덕분에 CARLA 0.9.15의 Python 환경을 유지하면서 최신 PyTorch GPU 추론을 사용할 수 있습니다.
 
-### 2. Hybrid A*: 검출한 슬롯까지 주차 경로를 만드는 방법
+### 2. 다섯 경로 계획 모드: 같은 주차 문제를 서로 다른 방식으로 푼다
+
+| 키 | Planner | 핵심 탐색 방식 |
+|---:|---|---|
+| `1` | Hybrid A* | 차량 motion lattice + obstacle heuristic + Reeds–Shepp |
+| `2` | HJBA* | HJI level-set BRT + QP 안전집합 + parallel bidirectional A* |
+| `3` | Li-FTHA Iterative OCP | fault-tolerant Hybrid A* + two-disc corridor + 반복 IPOPT |
+| `4` | RL-OGM | OGM 기반 SAC + action mask + Reeds–Shepp |
+| `5` | HOPE Original | semantic BEV·LiDAR SAC + Reeds–Shepp suffix |
+
+모든 모드는 CVT 출력, LiDAR 점유, Tesla 차체와 최종 독립 충돌검사를 공유합니다. `3`번은 논문 OCP가 정확한 종점을 직접 최적화하므로 별도 직선 terminal dock을 붙이지 않고, `5`번은 주차 중 0.5초마다 새 CVT 관측을 사용합니다.
+
+HJBA*의 논문 재현형 수치해석·안전집합·양방향 탐색은 [HJBA* 논문 재현형 구현 문서](docs/HJBA_PAPER_FAITHFUL_IMPLEMENTATION_KR.md), 3번의 FTHA·두 원 corridor·반복 box OCP는 [Li-FTHA 반복 OCP 구현 문서](docs/LI_ITERATIVE_OCP_IMPLEMENTATION_KR.md)에서 확인할 수 있습니다.
+
+현재 논문 재현형 HJBA*와 Hybrid A*를 Town05 동일 4개 episode에서 실제 closed-loop로 다시 측정했습니다. Hybrid A*는 4/4 성공, HJBA*는 3/4 성공과 1회 충돌이었고, HJBA*의 평균 계획시간은 약 35% 짧았습니다. 조건·episode별 원인·과거 LA3T* 기록은 [3개 planner 실제 비교실험 결과](docs/PARKING_PLANNER_EXPERIMENT_RESULT_KR.md)에 정리했습니다.
+
+#### 2-1. Hybrid A*: 정밀 motion lattice 탐색
 
 ![8채널 BEV를 사용한 Hybrid A* 경로 생성 예시](docs/assets/hybrid_astar_parking_path.png)
 
@@ -214,6 +231,26 @@ Tesla Model 3의 길이 `4.791780m`, 폭 `2.163450m`, wheelbase `3.004647m`, 조
 
 실행 중에는 처음 만든 경로를 현재 ego 좌표로 계속 재투영하고, 추종기가 `TRACK → INSERT → ALIGN → STOP` 단계로 조향·가속·브레이크 명령을 계산합니다. 마지막 점에 한 번 가까워졌다는 이유로 완료하지 않고, 위치·종방향·횡방향·yaw·저속 조건을 **8 tick 연속** 만족해야 주차 완료로 판정합니다. 경로 추종이 시작된 뒤에는 고정된 주행 종료 시간 대신 이 최종 정렬 조건을 만족할 때까지 계속 제어합니다.
 
+#### 2-2. HJBA*: HJ 도달가능성과 연결 상태를 사용하는 양방향 탐색
+
+현재 mode 2는 역방향 primitive 트리를 BRT라고 부르던 근사 구현이 아닙니다. 논문의 `(x,y,θ)` Dubins 시스템과 HJI variational inequality를 3차원 level-set 격자에서 직접 풀어 목표 기준 backward reachable tube를 만듭니다. 격자는 `41×41×72`, 위치 `0.5m`, yaw `5°`, 시간 범위 `8초`이며, 단조 semi-Lagrangian 방식으로 계산한 BRT는 목표 자세가 바뀌어도 회전·이동해 재사용합니다.
+
+현재 BEV의 장애물 픽셀은 각각 볼록 사각형으로 보고 Tesla 직사각형 차체와의 최소 signed distance를 계산합니다. 이는 논문의 두 convex polytope 거리 QP와 같은 문제를 사각형 전용 폐형식으로 푼 것입니다. `BRT ∩ signed-distance>0`에서 논문과 같이 최대 20개 connected state를 균일 샘플링합니다.
+
+각 connected state마다 시작점 쪽 forward search와 목표점 쪽 backward search를 수행합니다. 두 탐색 모두 connected state를 향하고 매 확장마다 collision-free Reeds–Shepp 연결을 시도합니다. forward search는 전진 primitive가 모두 막힌 경우에만 최대 조향 후진을 사용하고, backward search는 좁은 목표 주변을 위해 전·후진을 모두 사용합니다. 비용은 별도의 후진·조향·기어 패널티 없이 누적 primitive 길이만, 휴리스틱은 논문의 diagonal distance만 사용합니다. 최대 12개 스레드로 20개 연결 상태 분기를 계산하고 가장 짧은 성공 경로를 선택합니다.
+
+CARLA의 센서 점유맵은 매번 변하므로 동역학에만 의존하는 BRT는 캐시하고, 장애물에 의존하는 안전집합 교집합은 현재 BEV마다 다시 계산합니다. 공통 직선 terminal dock과 폐루프 추종기는 planner 바깥의 CARLA 실행 어댑터로 유지합니다.
+
+#### 2-3. Li-FTHA Iterative OCP: 유도 경로와 corridor를 함께 개선하는 최적화
+
+숫자키 `3`은 먼저 제한 시간 Hybrid A*를 수행합니다. 성공하지 못해도 goal-to-go가 가장 작은 best-so-far까지의 경로를 보존하고, 거기서 목표까지 팽창 지도 위 2D A*를 연결해 논문의 fault-tolerant Hybrid A* 유도 경로를 만듭니다.
+
+Tesla 차체는 논문 식대로 전·후 두 원으로 덮고, 각 원 반지름만큼 장애물을 팽창합니다. 유도 경로의 매 waypoint에서 전·후 원 중심을 포함하는 축정렬 local box를 생성합니다. 상태·제어·두 원 중심·총 시간을 최적화하되 자전거 운동학과 차체 기하 관계를 외부 페널티로 옮겨, 각 intermediate OCP에는 corridor를 포함한 box constraint만 남깁니다.
+
+CasADi/IPOPT로 구한 해를 다음 반복의 warm start로 사용하고 그 해를 따라 corridor를 다시 만듭니다. 수렴한 결과는 5cm 간격으로 조밀화해 Tesla 실제 직사각형과 장애물 셀을 다시 검사한 후에만 CARLA 추종기로 전달합니다. 기존 LA3T* 코드는 `--parking-planner la3t_star`로 별도 선택할 수 있습니다.
+
+동일 Tesla 자세·목표·장애물에서 5회 반복한 planner-only 측정에서는 Hybrid A*가 전체 플래너 단계 중앙값 `2.236초`, Li-FTHA가 `2.909초`였습니다. Li-FTHA는 더 짧은 안내 경로를 만들었지만 복잡한 우회 장면의 성공률과 계산시간은 현재 Hybrid A*가 우세했습니다. 조건과 실패를 포함한 결과는 [Hybrid A*와 Li-FTHA 동일 자세 속도 비교](docs/PLANNER_SPEED_BENCHMARK_20260803_KR.md)에 정리했습니다.
+
 ### 3. Q-learning: 보행자를 보고 주차 제어를 멈추는 방법
 
 #### 먼저 LiDAR로 보행자 상태를 만든다
@@ -235,16 +272,16 @@ Semantic LiDAR의 `object_idx`와 semantic tag로 같은 보행자의 포인트�
 
 world 좌표에서 속도를 계산하기 때문에 ego 차량이 움직여도 정지 보행자에게 가짜 속도가 생기는 것을 줄일 수 있습니다. 현재 위치와 속도로 0, 0.5, 1, 2초 뒤 위치를 예측하고 BEV에 점·선·화살표로 표시합니다.
 
-Semantic tag와 actor ID는 CARLA 시뮬레이터 메타데이터입니다. 따라서 이 부분은 실제 센서용 point-cloud detector가 아니라 CARLA에서 동적 정지 제어 구조를 검증하기 위한 구현입니다. 차량·정적 물체는 Hybrid A* 점유에는 사용하지만 Q-learning 동적 track에는 보행자만 전달합니다.
+Semantic tag와 actor ID는 CARLA 시뮬레이터 메타데이터입니다. 따라서 이 부분은 실제 센서용 point-cloud detector가 아니라 CARLA에서 동적 정지 제어 구조를 검증하기 위한 구현입니다. 차량·정적 물체는 공통 planner 점유에는 사용하지만 Q-learning 동적 track에는 보행자만 전달합니다.
 
 #### Q-table이 `normal`과 `stop` 중 하나를 고른다
 
-현재 Q-learning은 Hybrid A* 기본 제어의 진행 여부를 결정하는 이진 stop gate입니다.
+현재 Q-learning은 선택한 planner의 기본 경로 추종 제어를 진행할지 결정하는 이진 stop gate입니다.
 
 | 행동 | 뜻 | 차량에 적용되는 제어 |
 |---|---|---|
-| `normal` | 강화학습이 개입하지 않음 | Hybrid A*의 throttle·steer·brake 유지 |
-| `stop` | 정지 게이트 닫힘 | `throttle=0`, `brake=1.0`, Hybrid A*의 steer 유지 |
+| `normal` | 강화학습이 개입하지 않음 | 현재 경로 추종기의 throttle·steer·brake 유지 |
+| `stop` | 정지 게이트 닫힘 | `throttle=0`, `brake=1.0`, 현재 조향 유지 |
 
 `17,280개 상태`는 차량 주변을 17,280개 좌표 칸으로 나눈 뜻이 아닙니다. TTC, 진행 방향 거리, 횡방향 위치와 움직임, ego 속도, 전진/후진, 여유 거리, 보행자 수를 구간화해 만든 **17,280가지 상황 조합**입니다.
 
@@ -279,19 +316,21 @@ Q(state, action) ← Q(state, action)
 CARLA 추론 중에는 Q 값을 다시 업데이트하거나 무작위 탐색하지 않습니다. 현재 상태에서 Q 값이 큰 행동을 완전 greedy하게 선택하며, 결과가 `stop`이면 다음과 같이 최종 제어를 바꿉니다.
 
 ```text
-Hybrid A* 기본 명령: throttle, steer, brake
+선택 planner의 경로 추종 기본 명령: throttle, steer, brake
 
 Q = normal  → 기본 명령 그대로 VehicleControl에 전달
 Q = stop    → throttle = 0, brake = 1.0, steer = 기본 조향 유지
 ```
 
-보행자가 지나가 상태가 안전한 구간으로 바뀌고 `normal`의 Q 값이 다시 커지면, 정지 전에 따라가던 Hybrid A* 경로 제어를 이어갑니다. 자세한 상태 구간과 보상은 [Q-learning Stop Gate 문서](docs/Q_LEARNING_STOP_GATE_KR.md)에 정리되어 있습니다.
+보행자가 지나가 상태가 안전한 구간으로 바뀌고 `normal`의 Q 값이 다시 커지면, 정지 전에 따라가던 경로 제어를 이어갑니다. 자세한 상태 구간과 보상은 [Q-learning Stop Gate 문서](docs/Q_LEARNING_STOP_GATE_KR.md)에 정리되어 있습니다.
 
 Q 체크포인트가 없으면 추론기 시작을 중단합니다. 실행 중 Q 출력이 두 액션 형식과 다르면 `brake=1.0`의 fail-closed 정지를 적용합니다.
 
 ## 잘 구현됐는지 어떻게 확인했나
 
 ### 고정 주차 벤치마크
+
+아래 96회 수치는 기준 모드인 `1=Hybrid A*`로 측정한 기존 대규모 결과입니다. 현재 HJBA*는 대표 4개 episode에서 진단 비교했으며, LA3T*와 현재 HJBA*의 96회 규모 평가는 아직 별도로 수행하지 않았습니다.
 
 ![한 목표 슬롯을 평가하는 6개 시작 자세](docs/assets/benchmark_six_start_poses.png)
 
@@ -366,6 +405,15 @@ $env:CVT_WORKER_PYTHON = 'D:\venvs\cvt311\Scripts\python.exe'
 .\.python370\python.exe -m pip install -r requirements-carla370.txt
 .\.venv-train311\Scripts\python.exe -m pip install -r requirements-worker.txt
 ```
+
+HOPE 원본 Pygame/Tactics2D 소스는 upstream submodule로 고정하고, 이 저장소의 Tesla Model 3·20m BEV·학습 재개·고속 렌더링 변경은 재현 가능한 patch로 관리합니다. 처음 clone한 뒤 다음을 한 번 실행합니다.
+
+```powershell
+git submodule update --init --recursive
+.\setup_hope_tesla.ps1
+```
+
+학습 체크포인트와 실행 로그는 GitHub에 포함하지 않습니다. README의 체크포인트 경로에 별도로 배치한 뒤 학습 또는 추론을 시작합니다.
 
 CARLA 서버가 포트 2000에서 실행 중인 상태에서 다음 명령을 실행합니다.
 

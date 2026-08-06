@@ -5,7 +5,9 @@ This process runs in the CARLA Python environment. It builds the same parking
 scene and 4-camera rig as the collector, sends camera frames to the PyTorch
 worker, and displays predicted parking slots, vehicles, free slots, and BEV
 segmentation in a Pygame window. Pressing R performs one CVT inference, plans
-an exact terminal-docking Hybrid A* trajectory, and follows it in CARLA.
+an exact terminal-docking trajectory with the selected planner, and follows it
+in CARLA. Number keys select Hybrid A*, HJBA*, Li-FTHA iterative OCP,
+RL-OGM, or HOPE.
 """
 
 from __future__ import print_function
@@ -19,6 +21,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from multiprocessing.connection import Client
 
 import cv2
@@ -27,6 +30,17 @@ import pygame
 
 import carla
 import parking_data_collector as pdc
+from advanced_parking_planners import (
+    PLANNER_HYBRID_ASTAR,
+    PLANNER_HJBA_STAR,
+    PLANNER_HOPE_SAC,
+    PLANNER_KEY_BINDINGS,
+    PLANNER_LA3T_STAR,
+    PLANNER_LI_ITERATIVE_OCP,
+    PLANNER_RL_OGM,
+    normalize_planner_algorithm,
+    planner_display_name,
+)
 from hybrid_astar_bev_planner import (
     point_in_polygon,
     vehicle_specs_from_actor,
@@ -65,6 +79,26 @@ from parking_benchmark import (
     DEFAULT_YAW_TOLERANCE_DEG,
     ParkingEpisodeRecorder,
 )
+from rl_ogm.live_adapter import plan_live_rl_ogm
+from hope_original.live_adapter import (
+    decide_live_hope_original,
+    live_static_lidar_emergency_stop,
+    plan_live_hope_original,
+    validate_live_hope_rs_path,
+)
+from hope_original.live_session import (
+    accept_hope_live_plan as _accept_hope_live_plan,
+    hope_live_decision_due as _hope_live_decision_due,
+    hope_rs_tracking_stop_required as _hope_rs_tracking_stop_required,
+    hope_live_rs_safety_refresh_due as _hope_live_rs_safety_refresh_due,
+    hope_live_target_in_current_ego as _hope_live_target_in_current_ego,
+    hope_live_render_context_in_current_ego as _hope_live_render_context_in_current_ego,
+    invalidate_hope_live_rs as _invalidate_hope_live_rs,
+    new_hope_live_session as _new_hope_live_session,
+    record_hope_live_actor_pose as _record_hope_live_actor_pose,
+    request_hope_live_safety_recovery as _request_hope_live_safety_recovery,
+)
+from li_iterative_live_adapter import plan_live_li_iterative
 
 try:
     import msvcrt
@@ -72,14 +106,128 @@ except ImportError:
     msvcrt = None
 
 
+def plan_live_selected_planner(connection, prediction, **kwargs):
+    """Dispatch local search planners or Python 3.11 policy workers."""
+
+    algorithm = normalize_planner_algorithm(
+        kwargs.get("planner_algorithm", PLANNER_HYBRID_ASTAR)
+    )
+    if algorithm not in (
+        PLANNER_RL_OGM,
+        PLANNER_HOPE_SAC,
+        PLANNER_LI_ITERATIVE_OCP,
+    ):
+        local_kwargs = dict(kwargs)
+        local_kwargs.pop("stochastic_candidates", None)
+        local_kwargs.pop("hope_live_decision", None)
+        local_kwargs.pop("hope_decision_index", None)
+        local_kwargs.pop("hope_deterministic", None)
+        return plan_live_cvt_prediction(prediction, **local_kwargs)
+    target = kwargs.get("target_slot")
+    if target is None:
+        free_slots = list((prediction or {}).get("free_slots") or [])
+        target = free_slots[0] if free_slots else None
+    if algorithm == PLANNER_LI_ITERATIVE_OCP:
+        return plan_live_li_iterative(
+            connection,
+            prediction,
+            target,
+            kwargs.get("vehicle_specs"),
+            kwargs.get("bev_cfg"),
+            max_time_s=kwargs.get("max_time_s", 4.0),
+            start_direction=kwargs.get("start_direction", 1),
+            forward_speed_kmh=kwargs.get("forward_speed_kmh", 7.5),
+            reverse_speed_kmh=kwargs.get("reverse_speed_kmh", 7.5),
+            terminal_speed_kmh=kwargs.get("terminal_speed_kmh", 2.8),
+            terminal_alignment_speed_kmh=kwargs.get(
+                "terminal_alignment_speed_kmh", 2.2
+            ),
+            initial_speed_kmh=kwargs.get("initial_speed_kmh", 0.0),
+            parking_boundary_polygon_xy=kwargs.get(
+                "parking_boundary_polygon_xy"
+            ),
+            start_pose=kwargs.get("start_pose"),
+            compare_opposite_start=kwargs.get("compare_opposite_start", True),
+            goal_yaw_override_deg=kwargs.get("goal_yaw_override_deg"),
+        )
+    if algorithm == PLANNER_RL_OGM:
+        planner = plan_live_rl_ogm
+    elif bool(kwargs.get("hope_live_decision", False)):
+        planner = decide_live_hope_original
+    else:
+        planner = plan_live_hope_original
+    hope_live_kwargs = (
+        {
+            "decision_index": int(kwargs.get("hope_decision_index", 0)),
+            "deterministic": bool(kwargs.get("hope_deterministic", False)),
+            "render_start_rear_pose": kwargs.get(
+                "hope_render_start_rear_pose"
+            ),
+            "trajectory_history": kwargs.get(
+                "hope_trajectory_history"
+            ),
+            "allow_rs": kwargs.get("hope_allow_rs"),
+        }
+        if planner is decide_live_hope_original
+        else {}
+    )
+    return planner(
+        connection,
+        prediction,
+        target,
+        kwargs.get("vehicle_specs"),
+        kwargs.get("bev_cfg"),
+        forward_speed_kmh=kwargs.get("forward_speed_kmh", 7.5),
+        reverse_speed_kmh=kwargs.get("reverse_speed_kmh", 7.5),
+        **(
+            {"stochastic_candidates": kwargs.get("stochastic_candidates", 0)}
+            if planner is not decide_live_hope_original
+            else {}
+        ),
+        start_rear_pose=kwargs.get("start_pose"),
+        goal_yaw_override_deg=kwargs.get("goal_yaw_override_deg"),
+        **(
+            {"max_time_s": kwargs.get("max_time_s", 4.0)}
+            if planner is plan_live_hope_original
+            else {}
+        ),
+        **hope_live_kwargs
+    )
+
+
+def planner_stochastic_candidates(args, algorithm):
+    """Return the candidate count belonging to the selected policy planner."""
+
+    algorithm = normalize_planner_algorithm(algorithm)
+    if algorithm == PLANNER_RL_OGM:
+        return int(getattr(args, "rl_ogm_stochastic_candidates", 0))
+    if algorithm == PLANNER_HOPE_SAC:
+        return int(getattr(args, "hope_stochastic_candidates", 3))
+    return 0
+
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
-DEFAULT_MODEL5_CHECKPOINT = os.path.join(
-    ROOT,
+def _default_checkpoint_path(*parts):
+    for base in (ROOT, os.path.dirname(ROOT)):
+        candidate = os.path.join(base, *parts)
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.join(ROOT, *parts)
+
+
+DEFAULT_MODEL4_CHECKPOINT = _default_checkpoint_path(
+    "checkpoints",
+    "caa_grid_cvt_parking_v2l_resnet_polygiou_newdata_ext4_ubuntu",
+    "best.pt",
+)
+DEFAULT_MODEL5_CHECKPOINT = _default_checkpoint_path(
     "checkpoints",
     "caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719",
     "best.pt",
 )
+MODEL4_LABEL = "4:v2l-newdata-ext4"
 MODEL5_LABEL = "5:v2l-fullweather-stage3"
+CVT_MODEL_LABELS = {"4": MODEL4_LABEL, "5": MODEL5_LABEL}
 DYNAMIC_POLICY_NAME = "qlearning"
 DEFAULT_WORKER_PORT = 47673
 DEFAULT_AUTHKEY = b"caa-grid-cvt"
@@ -88,6 +236,16 @@ DEFAULT_DYNAMIC_Q_CHECKPOINT = os.path.join(
     "checkpoints",
     "dynamic_avoidance_qlearning_stop_gate",
     "best.npz",
+)
+DEFAULT_HOPE_CHECKPOINT = os.path.join(
+    ROOT,
+    "third_party",
+    "HOPE",
+    "src",
+    "log",
+    "exp",
+    "hope_original_pygame_tesla_20m_fast_v2_seed42",
+    "SAC_best.pt",
 )
 MOVING_PEDESTRIAN_SPEED_MPS = 1.25
 MOVING_PEDESTRIAN_PATROL_HALF_RANGE_M = 2.0
@@ -160,6 +318,45 @@ def parse_args():
     parser.add_argument("--worker-bind-host", default="")
     parser.add_argument("--worker-port", type=int, default=DEFAULT_WORKER_PORT)
     parser.add_argument("--worker-device", default="auto")
+    parser.add_argument(
+        "--checkpoint",
+        default=DEFAULT_MODEL5_CHECKPOINT,
+        help="Model 5 checkpoint passed to the inference worker.",
+    )
+    parser.add_argument(
+        "--model4-checkpoint",
+        default=DEFAULT_MODEL4_CHECKPOINT,
+        help="CVT Model 4 checkpoint made available to the inference worker.",
+    )
+    parser.add_argument(
+        "--initial-cvt-model",
+        choices=("4", "5"),
+        default="5",
+        help="Initial CVT model. Press M while idle to toggle Model 4/5.",
+    )
+    parser.add_argument(
+        "--rl-ogm-checkpoint",
+        default="",
+        help="static RL-OGM SAC checkpoint for planner=rl_ogm",
+    )
+    parser.add_argument("--rl-ogm-stochastic-candidates", type=int, default=0)
+    parser.add_argument(
+        "--hope-checkpoint",
+        default="",
+        help="original-HOPE Tesla SAC checkpoint for planner=hope_sac",
+    )
+    parser.add_argument("--hope-stochastic-candidates", type=int, default=3)
+    parser.add_argument(
+        "--hope-live-deterministic",
+        action="store_true",
+        help="use the SAC mean instead of released stochastic sampling in 2 Hz HOPE live mode",
+    )
+    parser.add_argument(
+        "--hope-live-max-consecutive-failures",
+        type=int,
+        default=6,
+        help="abort HOPE live mode after this many unsafe/invalid fresh decisions",
+    )
     parser.add_argument("--authkey", default=DEFAULT_AUTHKEY.decode("ascii"))
     parser.add_argument("--no-auto-start-worker", action="store_true")
     parser.add_argument("--continuous-inference", action="store_true")
@@ -190,6 +387,15 @@ def parse_args():
     parser.add_argument("--seg-refine-max-area", type=float, default=34.0)
     parser.add_argument("--no-shape-filter", action="store_true")
     parser.add_argument("--no-spawn-parked", action="store_true")
+    parser.add_argument(
+        "--parked-layout",
+        choices=("fixed", "random", "none"),
+        default="fixed",
+        help=(
+            "Town05 parked-car scene. 'fixed' restores the original CVT "
+            "inference layout; 'random' is intended for data collection."
+        ),
+    )
     parser.add_argument("--no-show-oracle", action="store_true")
     parser.add_argument("--no-topdown-window", action="store_true")
     parser.add_argument("--no-lidar-static", action="store_true")
@@ -221,7 +427,24 @@ def parse_args():
         "--dynamic-q-checkpoint",
         default=DEFAULT_DYNAMIC_Q_CHECKPOINT,
     )
-    parser.add_argument("--no-hybrid-path", action="store_true")
+    parser.add_argument(
+        "--no-hybrid-path",
+        action="store_true",
+        help="Disable parking path planning (legacy option name).",
+    )
+    parser.add_argument(
+        "--parking-planner",
+        choices=(
+            PLANNER_HYBRID_ASTAR,
+            PLANNER_HJBA_STAR,
+            PLANNER_LI_ITERATIVE_OCP,
+            PLANNER_LA3T_STAR,
+            PLANNER_RL_OGM,
+            PLANNER_HOPE_SAC,
+        ),
+        default=PLANNER_HYBRID_ASTAR,
+        help="Initial planner. Runtime keys: 1=Hybrid A*, 2=HJBA*, 3=Li-FTHA iterative OCP, 4=RL-OGM, 5=HOPE. LA3T* remains CLI-selectable.",
+    )
     parser.add_argument(
         "--hybrid-path-time-ms",
         type=float,
@@ -310,9 +533,33 @@ def start_worker(args):
     if args.no_auto_start_worker:
         return None
     script = os.path.join(ROOT, "scripts", "caa_grid_cvt_parking_inference_worker.py")
-    checkpoint = abs_checkpoint_path(DEFAULT_MODEL5_CHECKPOINT)
-    if not os.path.exists(checkpoint):
-        raise FileNotFoundError("checkpoint not found: {}".format(checkpoint))
+    # Benchmark and launcher scripts may pass an explicit checkpoint outside
+    # the repository (the normal layout keeps the large model in the parent
+    # CARLA directory).  Honor that argument instead of silently replacing it
+    # with the repository-relative default.
+    model5_checkpoint = abs_checkpoint_path(
+        getattr(args, "checkpoint", None) or DEFAULT_MODEL5_CHECKPOINT
+    )
+    if not os.path.exists(model5_checkpoint):
+        raise FileNotFoundError(
+            "CVT Model 5 checkpoint not found: {}".format(model5_checkpoint)
+        )
+    model4_checkpoint = abs_checkpoint_path(
+        getattr(args, "model4_checkpoint", None)
+        or DEFAULT_MODEL4_CHECKPOINT
+    )
+    if not os.path.exists(model4_checkpoint):
+        raise FileNotFoundError(
+            "CVT Model 4 checkpoint not found: {}".format(model4_checkpoint)
+        )
+    initial_model_id = str(
+        getattr(args, "initial_cvt_model", "5") or "5"
+    )
+    checkpoint = (
+        model4_checkpoint
+        if initial_model_id == "4"
+        else model5_checkpoint
+    )
     if not os.path.isdir(args.log_dir):
         os.makedirs(args.log_dir)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -321,6 +568,12 @@ def start_worker(args):
     common = [
         "--checkpoint",
         checkpoint,
+        "--checkpoint-model4",
+        model4_checkpoint,
+        "--checkpoint-model5",
+        model5_checkpoint,
+        "--initial-model-id",
+        initial_model_id,
         "--host",
         args.worker_bind_host or ("0.0.0.0" if args.worker_mode == "wsl" else args.worker_host),
         "--port",
@@ -370,6 +623,40 @@ def start_worker(args):
         "--seg-refine-max-area",
         str(args.seg_refine_max_area),
     ]
+    rl_ogm_checkpoint = ""
+    configured_rl_ogm_checkpoint = str(
+        getattr(args, "rl_ogm_checkpoint", "") or ""
+    ).strip()
+    if configured_rl_ogm_checkpoint:
+        rl_ogm_checkpoint = abs_checkpoint_path(configured_rl_ogm_checkpoint)
+        if not os.path.exists(rl_ogm_checkpoint):
+            raise FileNotFoundError("RL-OGM checkpoint not found: {}".format(rl_ogm_checkpoint))
+        common.extend(
+            [
+                "--rl-ogm-checkpoint",
+                rl_ogm_checkpoint,
+                "--rl-ogm-stochastic-candidates",
+                str(getattr(args, "rl_ogm_stochastic_candidates", 0)),
+            ]
+        )
+    hope_checkpoint = ""
+    configured_hope_checkpoint = str(
+        getattr(args, "hope_checkpoint", "") or ""
+    ).strip()
+    if configured_hope_checkpoint:
+        hope_checkpoint = abs_checkpoint_path(configured_hope_checkpoint)
+        if not os.path.exists(hope_checkpoint):
+            raise FileNotFoundError(
+                "original HOPE checkpoint not found: {}".format(hope_checkpoint)
+            )
+        common.extend(
+            [
+                "--hope-checkpoint",
+                hope_checkpoint,
+                "--hope-stochastic-candidates",
+                str(getattr(args, "hope_stochastic_candidates", 3)),
+            ]
+        )
     if args.no_shape_filter:
         common.append("--no-shape-filter")
     if args.no_seg_fallback:
@@ -381,10 +668,30 @@ def start_worker(args):
         root_wsl = windows_to_wsl_path(ROOT)
         script_wsl = windows_to_wsl_path(script)
         checkpoint_wsl = windows_to_wsl_path(checkpoint)
+        model4_checkpoint_wsl = windows_to_wsl_path(model4_checkpoint)
+        model5_checkpoint_wsl = windows_to_wsl_path(model5_checkpoint)
+        rl_ogm_checkpoint_wsl = (
+            windows_to_wsl_path(rl_ogm_checkpoint)
+            if rl_ogm_checkpoint
+            else ""
+        )
+        hope_checkpoint_wsl = (
+            windows_to_wsl_path(hope_checkpoint)
+            if hope_checkpoint
+            else ""
+        )
         wsl_args = []
         for item in common:
             if item == checkpoint:
                 wsl_args.append(checkpoint_wsl)
+            elif item == model4_checkpoint:
+                wsl_args.append(model4_checkpoint_wsl)
+            elif item == model5_checkpoint:
+                wsl_args.append(model5_checkpoint_wsl)
+            elif rl_ogm_checkpoint and item == rl_ogm_checkpoint:
+                wsl_args.append(rl_ogm_checkpoint_wsl)
+            elif hope_checkpoint and item == hope_checkpoint:
+                wsl_args.append(hope_checkpoint_wsl)
             else:
                 wsl_args.append(item)
         cmd_line = "cd {} && {} {}".format(
@@ -814,6 +1121,119 @@ def warp_bev_grid_to_path_origin(grid, actor_pose_in_path, cfg):
         (target_rows, target_cols),
         values[rows[valid], cols[valid]],
     )
+    return output
+
+
+def source_actor_pose_in_current_ego(source_pose_world, current_transform):
+    """Express a previous BEV's ego actor frame in the current ego frame."""
+
+    source_x, source_y, source_yaw = map(float, source_pose_world[:3])
+    current_x = float(current_transform.location.x)
+    current_y = float(current_transform.location.y)
+    current_yaw = math.radians(float(current_transform.rotation.yaw))
+    dx = source_x - current_x
+    dy = source_y - current_y
+    c = math.cos(current_yaw)
+    s = math.sin(current_yaw)
+    relative_yaw = (
+        float(source_yaw) - current_yaw + math.pi
+    ) % (2.0 * math.pi) - math.pi
+    return (
+        c * dx + s * dy,
+        -s * dx + c * dy,
+        relative_yaw,
+    )
+
+
+def transform_ego_geometry_item(item, source_pose_in_current):
+    """Reproject one CVT geometry dictionary into the current ego frame."""
+
+    result = dict(item or {})
+    ox, oy, yaw = map(float, source_pose_in_current[:3])
+    c = math.cos(yaw)
+    s = math.sin(yaw)
+
+    def transform_points(points):
+        rows = np.asarray(points or [], dtype=np.float64).reshape((-1, 2))
+        if not len(rows):
+            return []
+        return np.column_stack(
+            (
+                ox + c * rows[:, 0] - s * rows[:, 1],
+                oy + s * rows[:, 0] + c * rows[:, 1],
+            )
+        ).tolist()
+
+    if result.get("polygon_xy") is not None:
+        result["polygon_xy"] = transform_points(result.get("polygon_xy"))
+    center = result.get("center_xy")
+    if center is not None and len(center) >= 2:
+        result["center_xy"] = transform_points([center])[0]
+    if result.get("yaw_deg") is not None:
+        result["yaw_deg"] = float(result["yaw_deg"]) + math.degrees(yaw)
+    return result
+
+
+def prediction_in_current_ego(
+    prediction,
+    source_pose_world,
+    current_transform,
+    cfg,
+):
+    """Build a display-only rolling BEV centred and aligned on the live ego."""
+
+    if prediction is None or source_pose_world is None:
+        return prediction
+    relative_pose = source_actor_pose_in_current_ego(
+        source_pose_world,
+        current_transform,
+    )
+    output = dict(prediction)
+    seg = prediction.get("seg_mask")
+    if seg is not None:
+        values = np.asarray(seg)
+        if values.ndim == 3:
+            output["seg_mask"] = np.stack(
+                [
+                    warp_bev_grid_to_path_origin(channel, relative_pose, cfg)
+                    for channel in values
+                ],
+                axis=0,
+            )
+        elif values.ndim == 2:
+            output["seg_mask"] = warp_bev_grid_to_path_origin(
+                values,
+                relative_pose,
+                cfg,
+            )
+
+    grid_keys = (
+        "lidar_static_mask",
+        "lidar_static_obstacle_mask",
+        "lidar_object_mask",
+        "lidar_object_filtered_mask",
+        "lidar_object_obstacle_mask",
+        "lidar_nonvehicle_object_mask",
+        "lidar_nonvehicle_filtered_obstacle_mask",
+        "lidar_nonvehicle_obstacle_mask",
+        "lidar_object_category_labels",
+    )
+    for key in grid_keys:
+        if prediction.get(key) is not None:
+            output[key] = warp_bev_grid_to_path_origin(
+                prediction[key],
+                relative_pose,
+                cfg,
+            )
+
+    for key in ("raw_detections", "detections", "vehicles", "free_slots"):
+        if prediction.get(key) is not None:
+            output[key] = [
+                transform_ego_geometry_item(item, relative_pose)
+                for item in prediction.get(key) or []
+            ]
+    output["display_frame"] = "current_ego"
+    output["display_source_pose_in_current_ego"] = list(relative_pose)
     return output
 
 
@@ -1319,6 +1739,7 @@ def draw_bev_panel(
     ego_display_pose=None,
     dynamic_state=None,
     dynamic_info=None,
+    view_label=None,
 ):
     draw_bev_grid(
         screen,
@@ -1357,8 +1778,30 @@ def draw_bev_panel(
         for slot in prediction.get("free_slots") or []:
             if slot.get("occupied"):
                 continue
-            color = (255, 235, 70) if slot is selected_slot else (55, 255, 125)
-            draw_polygon(screen, rect, slot.get("polygon_xy") or [], color, width=5 if slot is selected_slot else 3)
+            is_selected = slot is selected_slot
+            if not is_selected and selected_slot is not None:
+                slot_id = slot.get("id") or slot.get("slot_id")
+                selected_id = selected_slot.get("id") or selected_slot.get(
+                    "slot_id"
+                )
+                if slot_id is not None and selected_id is not None:
+                    is_selected = str(slot_id) == str(selected_id)
+                else:
+                    slot_center = slot.get("center_xy")
+                    selected_center = selected_slot.get("center_xy")
+                    if slot_center is not None and selected_center is not None:
+                        is_selected = math.hypot(
+                            float(slot_center[0]) - float(selected_center[0]),
+                            float(slot_center[1]) - float(selected_center[1]),
+                        ) <= 0.15
+            color = (255, 235, 70) if is_selected else (55, 255, 125)
+            draw_polygon(
+                screen,
+                rect,
+                slot.get("polygon_xy") or [],
+                color,
+                width=5 if is_selected else 3,
+            )
         lidar_summary = prediction.get("lidar_object_summary") or {}
         if lidar_summary:
             category_points = (
@@ -1399,6 +1842,19 @@ def draw_bev_panel(
             fixed_view_label,
             (
                 rect[0] + rect[2] - fixed_view_label.get_width() - 10,
+                rect[1] + 8,
+            ),
+        )
+    elif view_label:
+        rolling_view_label = font.render(
+            str(view_label),
+            True,
+            (65, 220, 255),
+        )
+        screen.blit(
+            rolling_view_label,
+            (
+                rect[0] + rect[2] - rolling_view_label.get_width() - 10,
                 rect[1] + 8,
             ),
         )
@@ -2225,9 +2681,45 @@ def show_topdown_window(buffer, vehicle, control, weather_name, pedestrian_state
 
 def main():
     args = parse_args()
-    current_model_label = MODEL5_LABEL
+    active_planner_algorithm = normalize_planner_algorithm(
+        args.parking_planner
+    )
+    if active_planner_algorithm == PLANNER_HOPE_SAC and not str(
+        args.hope_checkpoint or ""
+    ).strip():
+        if not os.path.isfile(DEFAULT_HOPE_CHECKPOINT):
+            raise FileNotFoundError(
+                "HOPE planner requires --hope-checkpoint; default not found: {}".format(
+                    DEFAULT_HOPE_CHECKPOINT
+                )
+            )
+        args.hope_checkpoint = DEFAULT_HOPE_CHECKPOINT
     worker_proc = start_worker(args)
     conn, worker_status = connect_worker(args)
+    if active_planner_algorithm == PLANNER_HOPE_SAC:
+        hope_status = worker_status.get("hope_original") or {}
+        if not bool(hope_status.get("available", False)):
+            raise RuntimeError(
+                "HOPE planner is selected but its worker is unavailable: {}".format(
+                    hope_status.get("error", "checkpoint was not loaded")
+                )
+            )
+    if active_planner_algorithm == PLANNER_LI_ITERATIVE_OCP:
+        li_status = worker_status.get("li_iterative_ocp") or {}
+        if not bool(li_status.get("available", False)):
+            raise RuntimeError(
+                "Li iterative OCP planner is selected but IPOPT is unavailable: {}".format(
+                    li_status.get("error", "solver was not loaded")
+                )
+            )
+    current_model_id = str(
+        worker_status.get("model_id")
+        or getattr(args, "initial_cvt_model", "5")
+    )
+    current_model_label = CVT_MODEL_LABELS.get(
+        current_model_id,
+        "{}:custom".format(current_model_id),
+    )
     current_model_epoch = worker_status.get("epoch")
     dynamic_q_policy, _ = load_dynamic_q_policy(args)
     dynamic_policy_active = DYNAMIC_POLICY_NAME
@@ -2235,6 +2727,24 @@ def main():
     client = carla.Client(args.host, args.port)
     client.set_timeout(30.0)
     if not args.no_load_world:
+        # Recover a synchronous mode left behind by a force-closed previous
+        # run before load_world().  CARLA can otherwise wait for the dead
+        # synchronous master's tick while loading Town05 and remain at frame
+        # zero indefinitely.
+        bootstrap_world = client.get_world()
+        bootstrap_settings = bootstrap_world.get_settings()
+        if bool(bootstrap_settings.synchronous_mode):
+            # Any connected CARLA client may release a stale synchronous
+            # barrier.  Advance it once before changing settings so the RPC
+            # does not wait on a master process that no longer exists.
+            bootstrap_world.tick()
+            bootstrap_settings.synchronous_mode = False
+            bootstrap_settings.fixed_delta_seconds = None
+            bootstrap_world.apply_settings(bootstrap_settings)
+            print(
+                "[CARLA] released stale synchronous mode before world load",
+                flush=True,
+            )
         client.load_world(args.town)
     world = client.get_world()
     print("[CARLA] map={}".format(world.get_map().name), flush=True)
@@ -2250,13 +2760,39 @@ def main():
     )
 
     original_settings = world.get_settings()
+    if bool(original_settings.synchronous_mode):
+        # A force-closed inference client cannot restore CARLA's world
+        # settings in its finally block.  Recover that stale synchronous
+        # session before taking ownership; otherwise a fresh process can wait
+        # forever at frame zero while applying the same synchronous settings.
+        recovery_settings = world.get_settings()
+        recovery_settings.synchronous_mode = False
+        recovery_settings.fixed_delta_seconds = None
+        world.apply_settings(recovery_settings)
+        original_settings = world.get_settings()
+        print("[CARLA] recovered stale synchronous world settings", flush=True)
     settings = world.get_settings()
     settings.synchronous_mode = True
     settings.fixed_delta_seconds = 1.0 / float(args.fps)
     world.apply_settings(settings)
+    world.tick()
 
     bp_lib = world.get_blueprint_library()
-    parked_vehicles = [] if args.no_spawn_parked else pdc.spawn_parked_vehicles(world, bp_lib)
+    parked_layout = "none" if args.no_spawn_parked else str(args.parked_layout)
+    if parked_layout == "none":
+        parked_vehicles = []
+    elif parked_layout == "fixed":
+        parked_vehicles = pdc.spawn_fixed_inference_parked_vehicles(
+            world, bp_lib
+        )
+    else:
+        parked_vehicles = pdc.spawn_parked_vehicles(client, world, bp_lib)
+    print(
+        "[PARKED LAYOUT] mode={} spawned={}".format(
+            parked_layout, len(parked_vehicles)
+        ),
+        flush=True,
+    )
     environment_vehicle_objects = (
         pdc.collect_static_car_environment_objects(
             world,
@@ -2291,7 +2827,7 @@ def main():
     set_spectator(world, vehicle)
     vehicle_specs = vehicle_specs_from_actor(vehicle, pdc.LIDAR_CONFIG)
     print(
-        "[hybrid-a*] vehicle source={} half_length={:.2f} half_width={:.2f} wheel_base={:.3f} bicycle_max_steer_deg={:.1f} front_wheel_max_steer_deg={:.1f} min_turn_radius={:.2f} rear_axle_x={:.3f}".format(
+        "[planner-vehicle] source={} half_length={:.2f} half_width={:.2f} wheel_base={:.3f} bicycle_max_steer_deg={:.1f} front_wheel_max_steer_deg={:.1f} min_turn_radius={:.2f} rear_axle_x={:.3f}".format(
             str(vehicle_specs.get("spec_source", "-")),
             float(vehicle_specs.get("half_length", 0.0)),
             float(vehicle_specs.get("half_width", 0.0)),
@@ -2407,7 +2943,9 @@ def main():
     view_h = max(cam_h * 2, bev_size)
     bev_rect = (cam_w * 2, 0, bev_size, bev_size)
     screen = pygame.display.set_mode((view_w, view_h + hud_h))
-    pygame.display.set_caption("CAA Grid CVT | R infer -> click GREEN slot -> Hybrid A* auto park")
+    pygame.display.set_caption(
+        "CAA Grid CVT | 1 Hybrid A* | 2 HJBA* | 3 Li-FTHA-OCP | R infer"
+    )
     font = pygame.font.SysFont("monospace", 15)
     big_font = pygame.font.SysFont("monospace", 18)
     clock = pygame.time.Clock()
@@ -2484,6 +3022,8 @@ def main():
         "phase", "path_error_m", "heading_error_deg", "final_yaw_error_deg",
         "nearest_index", "target_index", "lookahead_m", "trajectory_speed_kmh",
         "planned_speed_kmh", "desired_bicycle_steer_deg", "limited_bicycle_steer_deg",
+        "hope_rs_speed_cap_kmh", "remaining_distance_m", "segment_end_distance_m",
+        "segment_end_along_m", "final_along_m", "cusp_overshot",
         "steer_rate_limited", "reacquired", "carla_steer", "throttle", "brake", "reverse",
         "dynamic_policy", "dynamic_tracks", "dynamic_risks", "dynamic_min_ttc_s",
         "dynamic_clearance_m", "dynamic_speed_scale", "dynamic_steer_residual",
@@ -2567,6 +3107,7 @@ def main():
         flush=True,
     )
     latest_prediction = None
+    latest_prediction_origin_pose = None
     latest_hybrid_plan = None
     latest_oracle = None
     latest_latency = 0.0
@@ -2581,6 +3122,31 @@ def main():
     autopark_path_origin_pose = None
     online_replan_count = 0
     online_replan_error_frames = 0
+    hope_live = {"active": False}
+
+    def clear_hope_live(reason="inactive"):
+        hope_live.clear()
+        hope_live.update({"active": False, "reason": str(reason)})
+
+    def stop_unsafe_hope_rs(reason, frame):
+        """Fail closed, then let HOPE replan only after CARLA has stopped."""
+
+        message = "HOPE RS SAFETY STOP: {}".format(reason)
+        _invalidate_hope_live_rs(hope_live, int(frame), message)
+        path_follower.clear(message)
+        stop_control = carla.VehicleControl(
+            throttle=0.0,
+            brake=1.0,
+            steer=0.0,
+            reverse=bool(control.reverse),
+            hand_brake=False,
+        )
+        # The normal control command was already applied earlier in this CARLA
+        # tick. Override it now so the very next physics step is braking.
+        vehicle.apply_control(stop_control)
+        print("[HOPE-RS-safety] {}".format(message), flush=True)
+        return stop_control, message
+
     snapshot_counter = 0
     last_snapshot_path = ""
     last_snapshot_key_ms = -100000
@@ -2588,7 +3154,14 @@ def main():
     ignore_quit_until_ms = pygame.time.get_ticks() + 1200
 
     print(
-        "[controls] R Model 5 inference, click green slot | Q-learning fixed | RCLICK=moving pedestrian | ALT+RCLICK=stationary pedestrian | L LiDAR | C/Shift+C weather | W/S/A/D/Space override | ESC quit",
+        "[controls] 1=Hybrid A* 2=HJBA* 3=Li-FTHA-OCP 4=RL-OGM 5=HOPE | M=CVT Model 4/5 | R=inference, click green slot | Q-learning fixed | RCLICK=moving pedestrian | ALT+RCLICK=stationary pedestrian | L LiDAR | C/Shift+C weather | W/S/A/D/Space override | ESC quit",
+        flush=True,
+    )
+    print(
+        "[planner] active={} ({})".format(
+            active_planner_algorithm,
+            planner_display_name(active_planner_algorithm),
+        ),
         flush=True,
     )
 
@@ -2600,10 +3173,174 @@ def main():
                 if event.type == pygame.QUIT:
                     if pygame.time.get_ticks() < ignore_quit_until_ms:
                         continue
+                    print("[exit] pygame window close event", flush=True)
                     return 0
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
                         return 0
+                    planner_key_map = {
+                        pygame.K_1: 1,
+                        pygame.K_KP1: 1,
+                        pygame.K_2: 2,
+                        pygame.K_KP2: 2,
+                        pygame.K_3: 3,
+                        pygame.K_KP3: 3,
+                        pygame.K_4: 4,
+                        pygame.K_KP4: 4,
+                        pygame.K_5: 5,
+                        pygame.K_KP5: 5,
+                    }
+                    if event.key in planner_key_map:
+                        selected_index = planner_key_map[event.key]
+                        selected_algorithm = PLANNER_KEY_BINDINGS[
+                            selected_index
+                        ]
+                        if (
+                            selected_algorithm == PLANNER_HOPE_SAC
+                            and not bool(
+                                (worker_status.get("hope_original") or {}).get(
+                                    "available", False
+                                )
+                            )
+                        ):
+                            status = (
+                                "HOPE is not loaded; launch start_hope_cvt_inference.cmd"
+                            )
+                            print("[planner] {}".format(status), flush=True)
+                            continue
+                        if (
+                            selected_algorithm == PLANNER_LI_ITERATIVE_OCP
+                            and not bool(
+                                (worker_status.get("li_iterative_ocp") or {}).get(
+                                    "available", False
+                                )
+                            )
+                        ):
+                            status = "Li iterative OCP is unavailable: IPOPT worker not loaded"
+                            print("[planner] {}".format(status), flush=True)
+                            continue
+                        if selected_algorithm != active_planner_algorithm:
+                            clear_hope_live("parking planner changed")
+                            finish_benchmark(
+                                "cancelled: parking planner changed"
+                            )
+                            path_follower.clear(
+                                "parking planner changed"
+                            )
+                            dynamic_controller.reset()
+                            pending_autopark = False
+                            selecting_autopark_slot = False
+                            selected_autopark_slot = None
+                            latest_hybrid_plan = None
+                            active_planner_algorithm = selected_algorithm
+                        status = "planner {}: {} selected; press R".format(
+                            selected_index,
+                            planner_display_name(
+                                active_planner_algorithm
+                            ),
+                        )
+                        print(
+                            "[planner] {} ({})".format(
+                                active_planner_algorithm,
+                                planner_display_name(
+                                    active_planner_algorithm
+                                ),
+                            ),
+                            flush=True,
+                        )
+                    if event.key == pygame.K_m:
+                        model_switch_busy = bool(
+                            hope_live.get("active", False)
+                            or path_follower.active
+                            or pending_autopark
+                            or selecting_autopark_slot
+                        )
+                        if model_switch_busy:
+                            status = (
+                                "CVT model switch blocked during active "
+                                "parking/slot selection"
+                            )
+                            print("[CVT-model] {}".format(status), flush=True)
+                        else:
+                            target_model_id = (
+                                "4" if current_model_id == "5" else "5"
+                            )
+                            try:
+                                status = "loading CVT Model {}...".format(
+                                    target_model_id
+                                )
+                                print(
+                                    "[CVT-model] {}".format(status),
+                                    flush=True,
+                                )
+                                conn.send(
+                                    {
+                                        "cmd": "switch_cvt_model",
+                                        "model_id": target_model_id,
+                                    }
+                                )
+                                switch_reply = conn.recv()
+                                if not switch_reply.get("ok"):
+                                    raise RuntimeError(
+                                        switch_reply.get(
+                                            "error", "worker rejected switch"
+                                        )
+                                    )
+                                current_model_id = str(
+                                    switch_reply.get(
+                                        "model_id", target_model_id
+                                    )
+                                )
+                                current_model_label = CVT_MODEL_LABELS.get(
+                                    current_model_id,
+                                    "{}:custom".format(current_model_id),
+                                )
+                                current_model_epoch = switch_reply.get(
+                                    "epoch"
+                                )
+                                for key in (
+                                    "model_id",
+                                    "epoch",
+                                    "val_loss",
+                                    "device",
+                                    "backbone",
+                                    "camera",
+                                    "checkpoint",
+                                    "target_schema",
+                                    "available_model_ids",
+                                ):
+                                    if key in switch_reply:
+                                        worker_status[key] = switch_reply[key]
+                                latest_prediction = None
+                                latest_prediction_origin_pose = None
+                                latest_hybrid_plan = None
+                                selected_autopark_slot = None
+                                active_autopark_prediction = None
+                                pending_snapshot = True
+                                status = (
+                                    "CVT {} epoch={} selected in {:.0f}ms; "
+                                    "refreshing snapshot"
+                                ).format(
+                                    current_model_label,
+                                    current_model_epoch,
+                                    float(
+                                        switch_reply.get(
+                                            "switch_latency_ms", 0.0
+                                        )
+                                    ),
+                                )
+                                print(
+                                    "[CVT-model] {}".format(status),
+                                    flush=True,
+                                )
+                            except Exception as exc:
+                                status = "CVT model switch failed: {}".format(
+                                    exc
+                                )
+                                print(
+                                    "[CVT-model-error] {}".format(exc),
+                                    flush=True,
+                                )
                     if event.key == pygame.K_c:
                         try:
                             reverse_weather = bool(event.mod & pygame.KMOD_SHIFT)
@@ -2645,7 +3382,9 @@ def main():
                                     "tracks": [],
                                 }
                                 latest_prediction = None
+                                latest_prediction_origin_pose = None
                                 latest_hybrid_plan = None
+                                clear_hope_live("LiDAR state changed")
                                 selected_autopark_slot = None
                                 selecting_autopark_slot = False
                                 pending_autopark = False
@@ -2675,11 +3414,13 @@ def main():
                         if (
                             pending_autopark
                             or selecting_autopark_slot
+                            or bool(hope_live.get("active", False))
                             or path_follower.active
                             or path_follower.completed
                             or path_follower.aborted
                         ):
                             finish_benchmark("cancelled by R")
+                            clear_hope_live("cancelled by R")
                             path_follower.clear("auto parking cancelled by R")
                             dynamic_controller.reset()
                             pending_autopark = False
@@ -2688,6 +3429,7 @@ def main():
                             status = path_follower.message
                             print("[auto-park] {}".format(status), flush=True)
                         else:
+                            clear_hope_live("new auto-parking request")
                             pending_autopark = True
                             pending_snapshot = True
                             selecting_autopark_slot = False
@@ -2707,11 +3449,14 @@ def main():
                         selected_autopark_slot = clicked_slot
                         center = clicked_slot.get("center_xy") or [0.0, 0.0]
                         status = (
-                            "selected slot ({:.2f},{:.2f}); planning path "
+                            "selected slot ({:.2f},{:.2f}); {} planning path "
                             "(max {:.1f}s)"
                         ).format(
                             float(center[0]),
                             float(center[1]),
+                            planner_display_name(
+                                active_planner_algorithm
+                            ),
                             float(args.hybrid_path_time_ms) / 1000.0,
                         )
                         print("[auto-park] {}".format(status), flush=True)
@@ -2748,7 +3493,8 @@ def main():
                                     z=0.0,
                                 )[:, :2].tolist()
                             )
-                            latest_hybrid_plan = plan_live_cvt_prediction(
+                            latest_hybrid_plan = plan_live_selected_planner(
+                                conn,
                                 latest_prediction,
                                 vehicle_specs=vehicle_specs,
                                 bev_cfg=BEV_CFG,
@@ -2762,13 +3508,54 @@ def main():
                                 parking_boundary_polygon_xy=(
                                     selected_boundary_polygon_xy
                                 ),
+                                planner_algorithm=(
+                                    active_planner_algorithm
+                                ),
+                                hope_live_decision=bool(
+                                    active_planner_algorithm
+                                    == PLANNER_HOPE_SAC
+                                ),
+                                hope_decision_index=0,
+                                hope_deterministic=bool(
+                                    args.hope_live_deterministic
+                                ),
+                                stochastic_candidates=int(
+                                    planner_stochastic_candidates(
+                                        args, active_planner_algorithm
+                                    )
+                                ),
                             )
                             benchmark_recorder.update_from_plan(
                                 latest_hybrid_plan
                             )
                             selecting_autopark_slot = False
-                            if latest_hybrid_plan.get("trackable"):
+                            if latest_hybrid_plan.get("arrived"):
+                                clear_hope_live("target already reached")
+                                path_follower.clear("AUTO PARK COMPLETE on initial HOPE frame")
+                                path_follower.completed = True
+                                vehicle.apply_control(
+                                    carla.VehicleControl(
+                                        throttle=0.0,
+                                        brake=1.0,
+                                        hand_brake=True,
+                                    )
+                                )
+                                status = "AUTO PARK COMPLETE: HOPE target already reached"
+                                finish_benchmark(status, completed=True)
+                            elif latest_hybrid_plan.get("trackable"):
                                 path_follower.start(latest_hybrid_plan, vehicle.get_transform())
+                                if active_planner_algorithm == PLANNER_HOPE_SAC:
+                                    hope_live.clear()
+                                    hope_live.update(
+                                        _new_hope_live_session(
+                                            clicked_slot,
+                                            latest_hybrid_plan,
+                                            vehicle.get_transform(),
+                                            int(benchmark_snapshot.frame),
+                                            int(args.fps),
+                                            vehicle_specs=vehicle_specs,
+                                        )
+                                    )
                                 dynamic_controller.reset()
                                 active_autopark_prediction = latest_prediction
                                 active_parking_boundary_polygon_xy = (
@@ -2780,8 +3567,16 @@ def main():
                                 online_replan_count = 0
                                 online_replan_error_frames = 0
                                 status = "AUTO STARTED for selected slot: {}".format(path_follower.message)
+                                if bool(hope_live.get("active", False)):
+                                    status = (
+                                        "HOPE LIVE STARTED: fresh CVT every 0.5 s; "
+                                        + path_follower.message
+                                    )
                                 print(
-                                    "[auto-park] selected path accepted length={:.2f}m terminal_reverse={:.2f}m planner={:.2f}s/{:.2f}s".format(
+                                    "[auto-park] {} path accepted length={:.2f}m terminal_reverse={:.2f}m planner={:.2f}s/{:.2f}s".format(
+                                        planner_display_name(
+                                            active_planner_algorithm
+                                        ),
                                         float(latest_hybrid_plan.get("path_length_m", 0.0)),
                                         float(latest_hybrid_plan.get("final_reverse_length_m", 0.0)),
                                         float(latest_hybrid_plan.get("elapsed_s", 0.0)),
@@ -2792,7 +3587,9 @@ def main():
                             else:
                                 path_follower.cancel(
                                     "AUTO ABORT selected slot: {}".format(
-                                        latest_hybrid_plan.get("message", "no trackable path")
+                                        latest_hybrid_plan.get(
+                                            "message", "no trackable path"
+                                        )
                                     )
                                 )
                                 status = path_follower.message
@@ -2835,14 +3632,31 @@ def main():
                 selected_autopark_slot = None
                 status = "manual override: slot selection cancelled"
                 print("[auto-park] slot selection cancelled by manual override", flush=True)
-            if manual_override and (path_follower.active or path_follower.completed or path_follower.aborted):
+            if manual_override and (
+                bool(hope_live.get("active", False))
+                or path_follower.active
+                or path_follower.completed
+                or path_follower.aborted
+            ):
                 finish_benchmark("cancelled: manual override")
+                clear_hope_live("manual override")
                 path_follower.clear("manual override")
                 status = "manual override: auto parking released"
                 print("[auto-park] manual override", flush=True)
 
             if pending_autopark or selecting_autopark_slot:
                 control = carla.VehicleControl(throttle=0.0, brake=1.0, steer=0.0, hand_brake=False)
+            elif bool(hope_live.get("active", False)) and not path_follower.active:
+                # A short SAC horizon or the current RS suffix may finish just
+                # before the next 0.5 s sensor decision. Hold position instead
+                # of dropping back to manual control.
+                control = carla.VehicleControl(
+                    throttle=0.0,
+                    brake=1.0,
+                    steer=0.0,
+                    reverse=bool(control.reverse),
+                    hand_brake=False,
+                )
             elif path_follower.active or path_follower.completed or path_follower.aborted:
                 velocity = vehicle.get_velocity()
                 follower_speed = 3.6 * math.sqrt(velocity.x ** 2 + velocity.y ** 2 + velocity.z ** 2)
@@ -2928,6 +3742,8 @@ def main():
                     >= emergency_replan_threshold_m
                 )
                 eligible_for_replan = bool(
+                    not bool(hope_live.get("active", False))
+                    and
                     active_autopark_prediction is not None
                     and autopark_path_origin_pose is not None
                     and path_follower.active
@@ -3016,7 +3832,8 @@ def main():
                     )
                     for replan_direction in replan_directions:
                         direction_started = time.perf_counter()
-                        candidate_plan = plan_live_cvt_prediction(
+                        candidate_plan = plan_live_selected_planner(
+                            conn,
                             active_autopark_prediction,
                             vehicle_specs=vehicle_specs,
                             bev_cfg=BEV_CFG,
@@ -3046,6 +3863,14 @@ def main():
                             goal_yaw_override_deg=(
                                 (latest_hybrid_plan or {}).get(
                                     "goal_yaw_deg"
+                                )
+                            ),
+                            planner_algorithm=(
+                                active_planner_algorithm
+                            ),
+                            stochastic_candidates=int(
+                                planner_stochastic_candidates(
+                                    args, active_planner_algorithm
                                 )
                             ),
                         )
@@ -3115,12 +3940,16 @@ def main():
                         )
                 if benchmark_finish_request is None:
                     if path_follower.completed:
+                        if bool(hope_live.get("active", False)):
+                            clear_hope_live(path_follower.message)
                         benchmark_finish_request = (
                             path_follower.message,
                             True,
                             False,
                         )
-                    elif path_follower.aborted:
+                    elif path_follower.aborted and not bool(
+                        hope_live.get("active", False)
+                    ):
                         benchmark_finish_request = (
                             path_follower.message,
                             False,
@@ -3209,6 +4038,12 @@ def main():
                         "planned_speed_kmh": command.get("planned_speed_kmh", ""),
                         "desired_bicycle_steer_deg": command.get("desired_bicycle_steer_deg", ""),
                         "limited_bicycle_steer_deg": command.get("limited_bicycle_steer_deg", ""),
+                        "hope_rs_speed_cap_kmh": command.get("hope_rs_speed_cap_kmh", ""),
+                        "remaining_distance_m": command.get("remaining_distance_m", ""),
+                        "segment_end_distance_m": command.get("segment_end_distance_m", ""),
+                        "segment_end_along_m": command.get("segment_end_along_m", ""),
+                        "final_along_m": command.get("final_along_m", ""),
+                        "cusp_overshot": command.get("cusp_overshot", ""),
                         "steer_rate_limited": command.get("steer_rate_limited", ""),
                         "reacquired": command.get("reacquired", ""),
                         "carla_steer": "{:.6f}".format(float(command["steer"])),
@@ -3278,6 +4113,12 @@ def main():
                 pdc.update_topdown_camera(topdown_camera, vehicle)
 
             tick_frame = world.tick()
+            if bool(hope_live.get("active", False)):
+                _record_hope_live_actor_pose(
+                    hope_live,
+                    vehicle.get_transform(),
+                    max_states=20,
+                )
             wait_for_camera_frame(tick_frame, avm_buffers, timeout_s=1.5)
             latest_lidar_sample = None
             latest_lidar_sample_synced = False
@@ -3398,6 +4239,7 @@ def main():
                     )
                 )
                 if len(collision_buffer.get("events") or []) > collision_begin:
+                    clear_hope_live("collision detected")
                     path_follower.cancel(
                         "AUTO ABORT: collision detected by benchmark sensor"
                     )
@@ -3422,14 +4264,35 @@ def main():
             sensors_ready = all(avm_buffers[name][0] is not None for name in CAMERAS)
             if sensors_ready:
                 infer_counter += 1
-                should_infer = bool(pending_snapshot) or (
+                hope_vehicle_stopped = bool(vehicle_speed_kmh(vehicle) <= 0.35)
+                hope_live_due = bool(
+                    active_planner_algorithm == PLANNER_HOPE_SAC
+                    and _hope_live_decision_due(
+                        hope_live,
+                        int(tick_frame),
+                        path_active=bool(path_follower.active),
+                        vehicle_stopped=hope_vehicle_stopped,
+                    )
+                )
+                # Baseline 18:54 behaviour: a latched RS suffix owns control
+                # until the follower completes it; there is no mid-route CVT
+                # safety refresh or policy replacement.
+                hope_rs_safety_due = False
+                should_infer = (
+                    bool(pending_snapshot)
+                    or hope_live_due
+                    or hope_rs_safety_due
+                    or (
                     bool(args.continuous_inference)
                     and not selecting_autopark_slot
                     and not path_follower.active
                     and infer_counter % max(1, int(args.infer_every)) == 0
+                    )
                 )
                 if should_infer:
                     autopark_this_inference = bool(pending_autopark)
+                    hope_decision_this_inference = bool(hope_live_due)
+                    hope_rs_safety_this_inference = bool(hope_rs_safety_due)
                     lidar_layer = None
                     lidar_sample = None
                     lidar_sample_synced = False
@@ -3491,9 +4354,30 @@ def main():
                             if autopark_this_inference:
                                 selecting_autopark_slot = False
                                 path_follower.cancel("AUTO ABORT: {}".format(status))
+                            if hope_decision_this_inference:
+                                clear_hope_live(status)
+                                path_follower.cancel(
+                                    "AUTO ABORT HOPE live: {}".format(status)
+                                )
+                                finish_benchmark(path_follower.message)
+                            if hope_rs_safety_this_inference:
+                                control, status = stop_unsafe_hope_rs(
+                                    "fresh CVT worker failed: {}".format(
+                                        reply.get("error", "unknown")
+                                    ),
+                                    tick_frame,
+                                )
                             print("[worker-error]\n{}".format(reply.get("traceback", reply)), flush=True)
                         else:
                             latest_prediction = reply
+                            prediction_origin_transform = vehicle.get_transform()
+                            latest_prediction_origin_pose = (
+                                float(prediction_origin_transform.location.x),
+                                float(prediction_origin_transform.location.y),
+                                math.radians(
+                                    float(prediction_origin_transform.rotation.yaw)
+                                ),
+                            )
                             lidar_summary = {}
                             lidar_object_summary = {}
                             if lidar_layer is not None:
@@ -3544,9 +4428,259 @@ def main():
                                 status += " LiDAR=unavailable"
                             else:
                                 status += " LiDAR=OFF"
-                            if not args.no_hybrid_path and not autopark_this_inference:
+                            if hope_rs_safety_this_inference:
+                                safety_transform = vehicle.get_transform()
+                                current_target, _current_goal_yaw_deg = (
+                                    _hope_live_target_in_current_ego(
+                                        hope_live,
+                                        safety_transform,
+                                    )
+                                )
+                                current_plan = path_follower.plan_in_current_ego(
+                                    safety_transform
+                                )
+                                current_states = list(
+                                    (current_plan or {}).get("states") or []
+                                )
+                                remaining_begin = max(
+                                    0,
+                                    min(
+                                        int(path_follower.progress_index),
+                                        max(0, len(current_states) - 1),
+                                    ),
+                                )
+                                remaining_states = current_states[remaining_begin:]
+                                rs_safety = validate_live_hope_rs_path(
+                                    latest_prediction,
+                                    current_target,
+                                    vehicle_specs,
+                                    BEV_CFG,
+                                    remaining_states,
+                                )
+                                hope_live["last_cvt_frame"] = int(tick_frame)
+                                hope_live["rs_safety_refresh_count"] = int(
+                                    hope_live.get("rs_safety_refresh_count", 0)
+                                ) + 1
+                                hope_live["last_rs_safety"] = dict(rs_safety)
+                                selected_autopark_slot = current_target
+                                active_autopark_prediction = latest_prediction
+                                if rs_safety.get("safe"):
+                                    hope_live["next_decision_frame"] = (
+                                        int(tick_frame)
+                                        + int(hope_live.get("interval_frames", 10))
+                                    )
+                                    status = (
+                                        "HOPE RS SAFE refresh={} frame={} "
+                                        "remaining={:.2f}m clearance={:.2f}m"
+                                    ).format(
+                                        int(
+                                            hope_live.get(
+                                                "rs_safety_refresh_count", 0
+                                            )
+                                        ),
+                                        int(tick_frame),
+                                        float(
+                                            rs_safety.get(
+                                                "checked_path_length_m", 0.0
+                                            )
+                                        ),
+                                        float(
+                                            rs_safety.get(
+                                                "minimum_clearance_m", 0.0
+                                            )
+                                        ),
+                                    )
+                                    print(
+                                        "[HOPE-RS-safety] {}".format(status),
+                                        flush=True,
+                                    )
+                                else:
+                                    control, status = stop_unsafe_hope_rs(
+                                        "{} collision_index={}".format(
+                                            rs_safety.get(
+                                                "message",
+                                                "remaining path invalid",
+                                            ),
+                                            rs_safety.get(
+                                                "first_collision_index"
+                                            ),
+                                        ),
+                                        tick_frame,
+                                    )
+                            if hope_decision_this_inference:
+                                decision_transform = vehicle.get_transform()
+                                current_target, current_goal_yaw_deg = (
+                                    _hope_live_target_in_current_ego(
+                                        hope_live,
+                                        decision_transform,
+                                    )
+                                )
+                                hope_render_context = (
+                                    _hope_live_render_context_in_current_ego(
+                                        hope_live,
+                                        decision_transform,
+                                    )
+                                )
+                                decision_index = int(
+                                    hope_live.get("decision_index", 1)
+                                )
+                                latest_hybrid_plan = plan_live_selected_planner(
+                                    conn,
+                                    latest_prediction,
+                                    vehicle_specs=vehicle_specs,
+                                    bev_cfg=BEV_CFG,
+                                    target_slot=current_target,
+                                    forward_speed_kmh=float(
+                                        args.auto_forward_speed_kmh
+                                    ),
+                                    reverse_speed_kmh=float(
+                                        args.auto_reverse_speed_kmh
+                                    ),
+                                    initial_speed_kmh=vehicle_speed_kmh(
+                                        vehicle
+                                    ),
+                                    planner_algorithm=PLANNER_HOPE_SAC,
+                                    hope_live_decision=True,
+                                    hope_decision_index=decision_index,
+                                    hope_deterministic=bool(
+                                        args.hope_live_deterministic
+                                    ),
+                                    goal_yaw_override_deg=(
+                                        current_goal_yaw_deg
+                                    ),
+                                    hope_render_start_rear_pose=(
+                                        hope_render_context[
+                                            "render_start_rear_pose"
+                                        ]
+                                    ),
+                                    hope_trajectory_history=(
+                                        hope_render_context[
+                                            "trajectory_history"
+                                        ]
+                                    ),
+                                )
+                                benchmark_recorder.update_from_plan(
+                                    latest_hybrid_plan,
+                                    plan_origin_transform=decision_transform,
+                                )
+                                hope_live["last_cvt_frame"] = int(tick_frame)
+                                hope_live["decision_index"] = decision_index + 1
+                                hope_live["next_decision_frame"] = (
+                                    int(tick_frame)
+                                    + int(hope_live.get("interval_frames", 10))
+                                )
+                                selected_autopark_slot = current_target
+                                active_autopark_prediction = latest_prediction
+                                if latest_hybrid_plan.get("arrived"):
+                                    completion_message = (
+                                        "AUTO PARK COMPLETE: HOPE live target "
+                                        "confirmed by fresh CVT"
+                                    )
+                                    clear_hope_live(completion_message)
+                                    path_follower.clear(completion_message)
+                                    path_follower.completed = True
+                                    vehicle.apply_control(
+                                        carla.VehicleControl(
+                                            throttle=0.0,
+                                            brake=1.0,
+                                            hand_brake=True,
+                                        )
+                                    )
+                                    status = completion_message
+                                    finish_benchmark(
+                                        completion_message,
+                                        completed=True,
+                                    )
+                                    print(
+                                        "[HOPE-live] {}".format(status),
+                                        flush=True,
+                                    )
+                                elif latest_hybrid_plan.get("trackable"):
+                                    hope_live["consecutive_failures"] = 0
+                                    rs_latched = _accept_hope_live_plan(
+                                        hope_live,
+                                        latest_hybrid_plan,
+                                        int(tick_frame),
+                                    )
+                                    path_follower.start(
+                                        latest_hybrid_plan,
+                                        decision_transform,
+                                    )
+                                    status = (
+                                        "HOPE LIVE decision={} frame={} mode={} "
+                                        "cvt={:.1f}ms policy={:.1f}ms "
+                                        "rs_latched={}"
+                                    ).format(
+                                        decision_index,
+                                        int(tick_frame),
+                                        str(
+                                            latest_hybrid_plan.get(
+                                                "live_mode", "-"
+                                            )
+                                        ),
+                                        float(latest_latency),
+                                        float(
+                                            latest_hybrid_plan.get(
+                                                "worker_latency_ms", 0.0
+                                            )
+                                        ),
+                                        bool(rs_latched),
+                                    )
+                                    print(
+                                        "[HOPE-live] {}".format(status),
+                                        flush=True,
+                                    )
+                                else:
+                                    failures = int(
+                                        hope_live.get(
+                                            "consecutive_failures", 0
+                                        )
+                                    ) + 1
+                                    hope_live["consecutive_failures"] = failures
+                                    path_follower.clear(
+                                        "HOPE live unsafe decision; holding"
+                                    )
+                                    status = (
+                                        "HOPE LIVE HOLD {}/{}: {}"
+                                    ).format(
+                                        failures,
+                                        int(
+                                            args.hope_live_max_consecutive_failures
+                                        ),
+                                        latest_hybrid_plan.get(
+                                            "message", "no safe action"
+                                        ),
+                                    )
+                                    print(
+                                        "[HOPE-live] {}".format(status),
+                                        flush=True,
+                                    )
+                                    if failures >= max(
+                                        1,
+                                        int(
+                                            args.hope_live_max_consecutive_failures
+                                        ),
+                                    ):
+                                        clear_hope_live(status)
+                                        path_follower.cancel(
+                                            "AUTO ABORT HOPE live after {} unsafe decisions: {}".format(
+                                                failures,
+                                                latest_hybrid_plan.get(
+                                                    "message", "no safe action"
+                                                ),
+                                            )
+                                        )
+                                        status = path_follower.message
+                                        finish_benchmark(status)
+                            if (
+                                not args.no_hybrid_path
+                                and not autopark_this_inference
+                                and not hope_decision_this_inference
+                                and not hope_rs_safety_this_inference
+                            ):
                                 try:
-                                    latest_hybrid_plan = plan_live_cvt_prediction(
+                                    latest_hybrid_plan = plan_live_selected_planner(
+                                        conn,
                                         latest_prediction,
                                         vehicle_specs=vehicle_specs,
                                         bev_cfg=BEV_CFG,
@@ -3561,9 +4695,20 @@ def main():
                                             vehicle.get_transform(),
                                             z=0.0,
                                         )[:, :2].tolist(),
+                                        planner_algorithm=(
+                                            active_planner_algorithm
+                                        ),
+                                        stochastic_candidates=int(
+                                            planner_stochastic_candidates(
+                                                args, active_planner_algorithm
+                                            )
+                                        ),
                                     )
                                     astar_mode = "track" if latest_hybrid_plan.get("trackable") else "preview"
-                                    status += " A*={} {}".format(
+                                    status += " PLAN[{}]={} {}".format(
+                                        planner_display_name(
+                                            active_planner_algorithm
+                                        ),
                                         astar_mode,
                                         str(latest_hybrid_plan.get("message", "-"))[:20],
                                     )
@@ -3575,7 +4720,7 @@ def main():
                                         "path_xy": [],
                                     }
                                     status += " A*=error"
-                                    print("[hybrid-a*-error] {}".format(exc), flush=True)
+                                    print("[planner-error] {}".format(exc), flush=True)
                             if autopark_this_inference:
                                 if args.no_hybrid_path:
                                     selecting_autopark_slot = False
@@ -3702,6 +4847,17 @@ def main():
                         if autopark_this_inference:
                             selecting_autopark_slot = False
                             path_follower.cancel("AUTO ABORT: {}".format(status))
+                        if hope_decision_this_inference:
+                            clear_hope_live(status)
+                            path_follower.cancel(
+                                "AUTO ABORT HOPE live: {}".format(status)
+                            )
+                            finish_benchmark(path_follower.message)
+                        if hope_rs_safety_this_inference:
+                            control, status = stop_unsafe_hope_rs(
+                                "fresh CVT communication failed: {}".format(exc),
+                                tick_frame,
+                            )
                         print("[worker-comm-error] {}".format(exc), flush=True)
                     finally:
                         pending_snapshot = False
@@ -3718,31 +4874,56 @@ def main():
 
             display_hybrid_plan = latest_hybrid_plan
             display_ego_pose = None
+            display_prediction = latest_prediction
+            display_selected_slot = selected_autopark_slot
+            bev_view_label = None
+            if (
+                active_planner_algorithm == PLANNER_HOPE_SAC
+                and latest_prediction is not None
+                and latest_prediction_origin_pose is not None
+            ):
+                current_display_transform = vehicle.get_transform()
+                source_pose_in_current = source_actor_pose_in_current_ego(
+                    latest_prediction_origin_pose,
+                    current_display_transform,
+                )
+                display_prediction = prediction_in_current_ego(
+                    latest_prediction,
+                    latest_prediction_origin_pose,
+                    current_display_transform,
+                    pdc.LIDAR_CONFIG,
+                )
+                if selected_autopark_slot is not None:
+                    display_selected_slot = transform_ego_geometry_item(
+                        selected_autopark_slot,
+                        source_pose_in_current,
+                    )
+                bev_view_label = "HOPE EGO-CENTERED | +X FRONT"
             if path_follower.has_path and (
                 path_follower.active or path_follower.completed or path_follower.aborted
             ):
-                display_hybrid_plan = (
-                    path_follower.source_plan
-                    if path_follower.source_plan is not None
-                    else latest_hybrid_plan
-                )
-                display_ego_pose = path_follower.actor_pose_in_bev0(
+                # Every CVT prediction is a fresh ego-centred rolling BEV.
+                # Render the retained path in that same current frame.  The
+                # old display mixed a fresh rolling prediction with BEV0 path
+                # coordinates and made the CVT look frozen at the first pose.
+                display_hybrid_plan = path_follower.plan_in_current_ego(
                     vehicle.get_transform()
                 )
             draw_bev_panel(
                 screen,
                 font,
                 bev_rect,
-                latest_prediction,
+                display_prediction,
                 latest_oracle,
                 show_oracle,
                 hybrid_plan=display_hybrid_plan,
                 vehicle_specs=vehicle_specs,
                 selecting_slot=selecting_autopark_slot,
-                selected_slot=selected_autopark_slot,
+                selected_slot=display_selected_slot,
                 ego_display_pose=display_ego_pose,
                 dynamic_state=latest_dynamic_state,
                 dynamic_info=latest_dynamic_info,
+                view_label=bev_view_label,
             )
 
             transform = vehicle.get_transform()
@@ -3756,10 +4937,18 @@ def main():
             lidar_category_points = (
                 lidar_summary.get("category_point_counts") or {}
             )
-            astar_status = "-"
+            planner_status = "-"
             if display_hybrid_plan is not None:
                 astar_mode = "track" if display_hybrid_plan.get("trackable") else "preview"
-                astar_status = "{} {} rev={:.1f}m Rmin={:.1f}m".format(
+                planner_status = "{} {} {} rev={:.1f}m Rmin={:.1f}m".format(
+                    str(
+                        display_hybrid_plan.get(
+                            "planner_display_name",
+                            planner_display_name(
+                                active_planner_algorithm
+                            ),
+                        )
+                    ),
                     astar_mode,
                     str(display_hybrid_plan.get("message", "-")),
                     float(display_hybrid_plan.get("final_reverse_length_m", 0.0)),
@@ -3767,13 +4956,14 @@ def main():
                 )
             hud_y = view_h + 8
             lidar_hud = (
-                "R=infer -> click GREEN | L=LiDAR {} PEDESTRIAN-ONLY P={} "
-                "blocked={} | A*={}"
+                "1/2/3/4/5 planner={} | M=CVT4/5 | R=infer -> click GREEN | L=LiDAR {} PEDESTRIAN-ONLY P={} "
+                "blocked={} | PLAN={}"
             ).format(
+                planner_display_name(active_planner_algorithm),
                 "ON" if lidar_enabled else "OFF",
                 int(lidar_category_points.get("pedestrian", 0)),
                 int(lidar_summary.get("blocked_slot_count", 0)),
-                astar_status[:24],
+                planner_status[:32],
             )
             dynamic_ttc = float(
                 latest_dynamic_info.get("min_ttc_s", float("inf"))
@@ -3898,4 +5088,27 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException:
+        crash_text = traceback.format_exc()
+        try:
+            crash_dir = os.path.join(ROOT, "run-logs")
+            if not os.path.isdir(crash_dir):
+                os.makedirs(crash_dir)
+            crash_path = os.path.join(
+                crash_dir,
+                "caa_grid_cvt_main_fatal_{}.log".format(
+                    datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                ),
+            )
+            with open(crash_path, "w") as crash_file:
+                crash_file.write(crash_text)
+            print("[fatal] traceback saved to {}".format(crash_path), flush=True)
+        except Exception:
+            pass
+        sys.stderr.write(crash_text)
+        sys.stderr.flush()
+        raise

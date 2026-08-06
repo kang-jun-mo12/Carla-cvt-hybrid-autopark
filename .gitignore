@@ -16,6 +16,7 @@ venv/
 # CARLA distribution and caches
 WindowsNoEditor/
 .egg-cache/
+.torchinductor_cache/
 
 # Model weights: distribute separately or through Git LFS/Release assets
 *.pt
@@ -28,9 +29,14 @@ run-logs/
 logs/
 snapshots/
 reports/
+artifacts/
 *.log
 *.out.log
 *.err.log
+
+# Generated training runs. Existing small reference checkpoints already
+# tracked by Git remain available; new experiment directories stay local.
+checkpoints/*/
 
 # Data
 data/

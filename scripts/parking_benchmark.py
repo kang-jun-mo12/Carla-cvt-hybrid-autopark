@@ -8,6 +8,7 @@ classification, CSV logging, and aggregation can be unit-tested separately.
 from __future__ import print_function
 
 import csv
+import json
 import math
 import os
 
@@ -30,6 +31,8 @@ EPISODE_FIELDS = [
     "end_frame",
     "model",
     "checkpoint_epoch",
+    "planner_algorithm",
+    "planner_kind",
     "weather",
     "target_slot_id",
     "target_source",
@@ -46,6 +49,14 @@ EPISODE_FIELDS = [
     "duration_s",
     "inference_time_s",
     "planner_time_s",
+    "planning_budget_s",
+    "planner_expansions",
+    "analytic_expansions",
+    "path_length_m",
+    "min_clearance_m",
+    "gear_switches",
+    "steering_total_variation_deg",
+    "planner_diagnostics_json",
     "collision_count",
     "max_collision_impulse",
     "completed",
@@ -282,21 +293,73 @@ class ParkingEpisodeRecorder(object):
                 "" if checkpoint_epoch is None else int(checkpoint_epoch)
             ),
             "planner_time_s": None,
+            "planner_algorithm": "",
+            "planner_kind": "",
+            "planning_budget_s": None,
+            "planner_expansions": None,
+            "analytic_expansions": None,
+            "path_length_m": None,
+            "min_clearance_m": None,
+            "gear_switches": None,
+            "steering_total_variation_deg": None,
+            "planner_diagnostics_json": "{}",
             "collision_event_index": int(collision_event_index),
         }
         self._next_episode_id += 1
         return int(self.active["episode_id"])
 
-    def update_from_plan(self, plan):
+    def update_from_plan(self, plan, plan_origin_transform=None):
         if self.active is None:
             raise RuntimeError("no active parking benchmark episode")
+        # A closed-loop plan is expressed in the fresh current-ego BEV.  The
+        # original episode pose is correct only for the first plan; reusing it
+        # makes an otherwise fixed world target drift in the audit CSV.
+        plan_origin_pose = (
+            self.active["origin_pose"]
+            if plan_origin_transform is None
+            else pose_from_transform(plan_origin_transform)
+        )
         self.active["target"] = target_from_plan(
             plan,
-            self.active["origin_pose"],
+            plan_origin_pose,
         )
         planner_time = (plan or {}).get("elapsed_s")
         self.active["planner_time_s"] = (
             None if planner_time is None else float(planner_time)
+        )
+        plan = dict(plan or {})
+        quality = dict(plan.get("path_quality") or {})
+        self.active["planner_algorithm"] = str(
+            plan.get("planner_algorithm", "")
+        )
+        self.active["planner_kind"] = str(
+            plan.get("planner_kind", "")
+        )
+        for key in (
+            "planning_budget_s",
+            "planner_expansions",
+            "analytic_expansions",
+            "path_length_m",
+            "min_clearance_m",
+        ):
+            value = plan.get(key)
+            self.active[key] = (
+                None if value is None else float(value)
+            )
+        self.active["gear_switches"] = (
+            None
+            if quality.get("gear_switches") is None
+            else int(quality["gear_switches"])
+        )
+        self.active["steering_total_variation_deg"] = (
+            None
+            if quality.get("steering_total_variation_deg") is None
+            else float(quality["steering_total_variation_deg"])
+        )
+        self.active["planner_diagnostics_json"] = json.dumps(
+            plan.get("planner_diagnostics") or {},
+            sort_keys=True,
+            separators=(",", ":"),
         )
 
     def elapsed(self, sim_time):
@@ -350,6 +413,8 @@ class ParkingEpisodeRecorder(object):
             "end_frame": int(end_frame),
             "model": episode["model"],
             "checkpoint_epoch": episode["checkpoint_epoch"],
+            "planner_algorithm": episode["planner_algorithm"],
+            "planner_kind": episode["planner_kind"],
             "weather": episode["weather"],
             "target_slot_id": target.get("slot_id", ""),
             "target_source": target.get("source", ""),
@@ -368,6 +433,24 @@ class ParkingEpisodeRecorder(object):
             ),
             "inference_time_s": _number(episode["inference_time_s"]),
             "planner_time_s": _number(episode["planner_time_s"]),
+            "planning_budget_s": _number(episode["planning_budget_s"]),
+            "planner_expansions": _number(
+                episode["planner_expansions"], digits=0
+            ),
+            "analytic_expansions": _number(
+                episode["analytic_expansions"], digits=0
+            ),
+            "path_length_m": _number(episode["path_length_m"]),
+            "min_clearance_m": _number(episode["min_clearance_m"]),
+            "gear_switches": _number(
+                episode["gear_switches"], digits=0
+            ),
+            "steering_total_variation_deg": _number(
+                episode["steering_total_variation_deg"]
+            ),
+            "planner_diagnostics_json": episode[
+                "planner_diagnostics_json"
+            ],
             "collision_count": int(collision_count),
             "max_collision_impulse": _number(max_impulse),
             "completed": int(bool(completed)),

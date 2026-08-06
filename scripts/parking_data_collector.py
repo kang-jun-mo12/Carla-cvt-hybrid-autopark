@@ -313,6 +313,35 @@ CVT_WEATHER_SETTLE_TICKS = max(
     int(os.environ.get("CARLA_CVT_WEATHER_SETTLE_TICKS", "10")),
 )
 
+# O-key collection rerolls the parked-car scene before every saved sample.
+# Keeping the bounds below 100% guarantees that the lot still contains useful
+# free-space/parking-slot supervision even in the densest layouts.
+AUTO_RANDOM_PARKED_VEHICLES = env_flag("CARLA_AUTO_RANDOM_PARKED_VEHICLES", True)
+AUTO_PARKED_MIN_OCCUPANCY = max(
+    0.0,
+    min(0.95, float(os.environ.get("CARLA_AUTO_PARKED_MIN_OCCUPANCY", "0.25"))),
+)
+AUTO_PARKED_MAX_OCCUPANCY = max(
+    AUTO_PARKED_MIN_OCCUPANCY,
+    min(0.95, float(os.environ.get("CARLA_AUTO_PARKED_MAX_OCCUPANCY", "0.70"))),
+)
+AUTO_PARKED_LONGITUDINAL_JITTER_M = max(
+    0.0,
+    float(os.environ.get("CARLA_AUTO_PARKED_LONGITUDINAL_JITTER_M", "0.18")),
+)
+AUTO_PARKED_LATERAL_JITTER_M = max(
+    0.0,
+    float(os.environ.get("CARLA_AUTO_PARKED_LATERAL_JITTER_M", "0.12")),
+)
+AUTO_PARKED_YAW_JITTER_DEG = max(
+    0.0,
+    float(os.environ.get("CARLA_AUTO_PARKED_YAW_JITTER_DEG", "4.0")),
+)
+AUTO_PARKED_REVERSE_PROBABILITY = max(
+    0.0,
+    min(1.0, float(os.environ.get("CARLA_AUTO_PARKED_REVERSE_PROBABILITY", "0.50"))),
+)
+
 
 def default_cvt_record_worker_python():
     for rel in (
@@ -3364,7 +3393,7 @@ def show_topdown_window(
     cv2.waitKey(1)
 
 
-def spawn_parked_vehicles(world, bp_lib):
+def _legacy_spawn_parked_vehicles_fixed_layout(world, bp_lib):
     """
     목표 주차칸(PARKING_GOAL_X/Y)은 비워두고 주변 주차칸에 정적 차량을 배치한다.
     CARLA 기본 맵은 주차선 슬롯 좌표를 직접 제공하지 않으므로 목표칸 중심과
@@ -3454,6 +3483,298 @@ def spawn_parked_vehicles(world, bp_lib):
         f"slot_axis={PARKED_SLOT_AXIS_YAW:.1f}deg, 차량 {len(parked)}대 배치"
     )
     return parked
+
+
+def spawn_fixed_inference_parked_vehicles(world, bp_lib):
+    """Restore the deterministic Town05 layout used by the CVT inference UI.
+
+    Dataset collection intentionally randomizes occupancy, pose jitter and
+    vehicle direction. Live planner comparison must instead keep the original
+    scene fixed across restarts so only the selected planner changes.
+    """
+
+    # The live inference entry point enables synchronous mode before creating
+    # the scene.  The legacy layout intentionally uses individual
+    # try_spawn_actor calls, which can wait forever when Town05 is still at
+    # frame zero.  Spawn this deterministic startup scene in asynchronous mode
+    # and restore the caller's exact settings immediately afterwards.
+    original_settings = world.get_settings()
+    restore_synchronous_mode = bool(original_settings.synchronous_mode)
+    if restore_synchronous_mode:
+        spawn_settings = world.get_settings()
+        spawn_settings.synchronous_mode = False
+        world.apply_settings(spawn_settings)
+    try:
+        parked = _legacy_spawn_parked_vehicles_fixed_layout(world, bp_lib)
+    finally:
+        if restore_synchronous_mode:
+            world.apply_settings(original_settings)
+    print(
+        "[PARKED INFERENCE FIXED] cars={} goal=({:.2f},{:.2f})".format(
+            len(parked), PARKING_GOAL_X, PARKING_GOAL_Y
+        )
+    )
+    return parked
+
+
+def parked_vehicle_blueprints(bp_lib):
+    """Return varied four-wheel blueprints suitable for parking stalls."""
+    blueprints = []
+    seen = set()
+    for pattern in PARKED_VEHICLE_FILTERS:
+        for blueprint in bp_lib.filter(pattern):
+            blueprint_id = str(blueprint.id)
+            if blueprint_id not in seen:
+                blueprints.append(blueprint)
+                seen.add(blueprint_id)
+    if not blueprints:
+        blueprints = list(bp_lib.filter("vehicle.*"))
+    return blueprints
+
+
+def select_random_parked_slots(slots, previous_signature=None, rng=None):
+    """Select a bounded random occupancy layout that differs from the last one."""
+    rng = rng or random
+    slots = list(slots or [])
+    if not slots:
+        return []
+
+    slot_count = len(slots)
+    min_count = max(1, int(math.ceil(slot_count * AUTO_PARKED_MIN_OCCUPANCY)))
+    max_count = max(min_count, int(math.floor(slot_count * AUTO_PARKED_MAX_OCCUPANCY)))
+    max_count = min(slot_count, max_count)
+    requested = rng.randint(min_count, max_count)
+    selected = rng.sample(slots, requested)
+
+    previous = tuple(sorted(str(slot_id) for slot_id in (previous_signature or ())))
+    signature = tuple(sorted(str(slot["slot_id"]) for slot in selected))
+    if signature == previous and requested < slot_count:
+        selected_ids = {str(slot["slot_id"]) for slot in selected}
+        replacements = [slot for slot in slots if str(slot["slot_id"]) not in selected_ids]
+        if replacements:
+            selected[rng.randrange(len(selected))] = rng.choice(replacements)
+    return selected
+
+
+def randomized_parked_vehicle_transform(slot, rng=None):
+    """Jitter a vehicle inside its stall and randomly flip parking direction."""
+    rng = rng or random
+    slot_yaw = float(slot["yaw"])
+    yaw_rad = math.radians(slot_yaw)
+    longitudinal_m = rng.uniform(
+        -AUTO_PARKED_LONGITUDINAL_JITTER_M,
+        AUTO_PARKED_LONGITUDINAL_JITTER_M,
+    )
+    lateral_m = rng.uniform(
+        -AUTO_PARKED_LATERAL_JITTER_M,
+        AUTO_PARKED_LATERAL_JITTER_M,
+    )
+    x = (
+        float(slot["x"])
+        + math.cos(yaw_rad) * longitudinal_m
+        - math.sin(yaw_rad) * lateral_m
+    )
+    y = (
+        float(slot["y"])
+        + math.sin(yaw_rad) * longitudinal_m
+        + math.cos(yaw_rad) * lateral_m
+    )
+    reverse_yaw = 180.0 if rng.random() < AUTO_PARKED_REVERSE_PROBABILITY else 0.0
+    yaw = slot_yaw + reverse_yaw + rng.uniform(
+        -AUTO_PARKED_YAW_JITTER_DEG,
+        AUTO_PARKED_YAW_JITTER_DEG,
+    )
+    return carla.Transform(
+        carla.Location(x=float(x), y=float(y), z=float(PARKED_Z)),
+        carla.Rotation(yaw=float(yaw)),
+    )
+
+
+def destroy_parked_vehicles(client, actors):
+    actors = [actor for actor in actors or [] if actor is not None]
+    if not actors:
+        return
+    try:
+        client.apply_batch_sync(
+            [carla.command.DestroyActor(int(actor.id)) for actor in actors],
+            False,
+        )
+        return
+    except Exception:
+        pass
+    for actor in actors:
+        try:
+            actor.destroy()
+        except Exception:
+            pass
+
+
+def spawn_random_parked_vehicles(
+    client,
+    world,
+    bp_lib,
+    cfg=None,
+    sample_index=-1,
+    previous_signature=None,
+):
+    """Batch-spawn a new random parked-car layout over the real stall map."""
+    if not FILL_PARKING_SPOTS:
+        return [], {
+            "enabled": False,
+            "sample_index": int(sample_index),
+            "slot_count": 0,
+            "requested": 0,
+            "spawned": 0,
+            "occupied_slot_ids": [],
+        }
+
+    slots = build_parking_slot_specs(cfg or LIDAR_CONFIG)
+    blueprints = parked_vehicle_blueprints(bp_lib)
+    if not slots or not blueprints:
+        return [], {
+            "enabled": True,
+            "sample_index": int(sample_index),
+            "slot_count": int(len(slots)),
+            "requested": 0,
+            "spawned": 0,
+            "occupied_slot_ids": [],
+            "error": "no_parking_slots" if not slots else "no_vehicle_blueprints",
+        }
+
+    selected = select_random_parked_slots(
+        slots,
+        previous_signature=previous_signature,
+    )
+    commands = []
+    command_meta = []
+    for slot in selected:
+        blueprint = random.choice(blueprints)
+        if blueprint.has_attribute("role_name"):
+            blueprint.set_attribute("role_name", "auto_random_parked_obstacle")
+        if blueprint.has_attribute("color"):
+            colors = list(blueprint.get_attribute("color").recommended_values)
+            if colors:
+                blueprint.set_attribute("color", random.choice(colors))
+        transform = randomized_parked_vehicle_transform(slot)
+        commands.append(
+            carla.command.SpawnActor(blueprint, transform).then(
+                carla.command.SetSimulatePhysics(
+                    carla.command.FutureActor,
+                    False,
+                )
+            )
+        )
+        command_meta.append({
+            "slot_id": str(slot["slot_id"]),
+            "row": str(slot.get("row", "")),
+            "type_id": str(blueprint.id),
+            "transform": transform,
+        })
+
+    spawn_errors = []
+    spawned_meta = []
+    try:
+        responses = client.apply_batch_sync(commands, False)
+    except Exception as exc:
+        responses = []
+        spawn_errors.append(str(exc))
+    for response, meta in zip(responses, command_meta):
+        error = str(getattr(response, "error", "") or "")
+        actor_id = int(getattr(response, "actor_id", 0) or 0)
+        if error or actor_id <= 0:
+            spawn_errors.append(error or "invalid_actor_id")
+            continue
+        spawned_meta.append((actor_id, meta))
+
+    actor_by_id = {}
+    if spawned_meta:
+        actor_ids = [actor_id for actor_id, _ in spawned_meta]
+        try:
+            actor_by_id = {
+                int(actor.id): actor
+                for actor in world.get_actors(actor_ids)
+            }
+        except Exception:
+            for actor_id in actor_ids:
+                try:
+                    actor = world.get_actor(actor_id)
+                except Exception:
+                    actor = None
+                if actor is not None:
+                    actor_by_id[int(actor_id)] = actor
+
+    actors = []
+    placements = []
+    orphan_actor_ids = []
+    for actor_id, meta in spawned_meta:
+        actor = actor_by_id.get(int(actor_id))
+        if actor is None:
+            spawn_errors.append("actor_lookup_failed:{}".format(actor_id))
+            orphan_actor_ids.append(int(actor_id))
+            continue
+        try:
+            actor.set_autopilot(False)
+            actor.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+        except Exception:
+            pass
+        actors.append(actor)
+        placements.append({
+            "actor_id": int(actor_id),
+            "slot_id": meta["slot_id"],
+            "row": meta["row"],
+            "type_id": meta["type_id"],
+            "transform": transform_to_dict(meta["transform"]),
+        })
+
+    if orphan_actor_ids:
+        try:
+            client.apply_batch_sync(
+                [carla.command.DestroyActor(actor_id) for actor_id in orphan_actor_ids],
+                False,
+            )
+        except Exception:
+            pass
+
+    occupied_slot_ids = sorted(item["slot_id"] for item in placements)
+    previous = tuple(sorted(str(slot_id) for slot_id in (previous_signature or ())))
+    actual_signature = tuple(occupied_slot_ids)
+    return actors, {
+        "enabled": True,
+        "sample_index": int(sample_index),
+        "slot_count": int(len(slots)),
+        "requested": int(len(selected)),
+        "spawned": int(len(actors)),
+        "requested_occupancy": float(len(selected)) / float(max(len(slots), 1)),
+        "actual_occupancy": float(len(actors)) / float(max(len(slots), 1)),
+        "planned_slot_ids": sorted(str(slot["slot_id"]) for slot in selected),
+        "occupied_slot_ids": occupied_slot_ids,
+        "layout_changed_from_previous": bool(actual_signature != previous),
+        "spawn_errors": spawn_errors,
+        "placements": placements,
+        "batch_spawn": True,
+        "physics_enabled": False,
+    }
+
+
+def spawn_parked_vehicles(client, world, bp_lib):
+    """Create the initial randomized parking layout used before O is pressed."""
+    actors, metadata = spawn_random_parked_vehicles(
+        client,
+        world,
+        bp_lib,
+        cfg=LIDAR_CONFIG,
+        sample_index=-1,
+    )
+    print(
+        "[PARKED INIT] cars={}/{} slots={} occupancy={:.1%} errors={}".format(
+            metadata.get("spawned", 0),
+            metadata.get("requested", 0),
+            metadata.get("slot_count", 0),
+            metadata.get("actual_occupancy", 0.0),
+            len(metadata.get("spawn_errors", [])),
+        )
+    )
+    return actors
 
 
 def actor_footprint_world_points_at_transform(actor, actor_transform):
@@ -6452,7 +6773,7 @@ def main():
     )
 
     bp_lib = world.get_blueprint_library()
-    parked_vehicles = spawn_parked_vehicles(world, bp_lib)
+    parked_vehicles = spawn_parked_vehicles(client, world, bp_lib)
 
     # 차량 스폰
     vehicle_bp  = bp_lib.filter(VEHICLE_FILTER)[0]
@@ -6596,6 +6917,9 @@ def main():
         "pedestrians": [],
         "pedestrian_meta": {},
         "pedestrian_spawned_total": 0,
+        "parked_layout_meta": {},
+        "last_parked_signature": (),
+        "parked_vehicle_observations_total": 0,
         "ground_cache": {},
         "started_at": None,
         "obstacle_polygons": auto_obstacle_polygons,
@@ -6668,6 +6992,9 @@ def main():
                                 auto_collect["saved"] = 0
                                 auto_collect["failed_candidates"] = 0
                                 auto_collect["pedestrian_spawned_total"] = 0
+                                auto_collect["parked_layout_meta"] = {}
+                                auto_collect["last_parked_signature"] = ()
+                                auto_collect["parked_vehicle_observations_total"] = 0
                                 auto_collect["pedestrian_meta"] = {}
                                 auto_collect["started_at"] = time.time()
                                 auto_collect["obstacle_polygons"] = (
@@ -6680,11 +7007,13 @@ def main():
                                     )
                                 )
                                 print(
-                                    "\n[AUTO START] target={} mode=random_safe_person fast={} people={}..{} settle_ticks={}".format(
+                                    "\n[AUTO START] target={} mode=random_safe_person+random_parked fast={} people={}..{} parked={:.0%}..{:.0%} settle_ticks={}".format(
                                         auto_collect["target"],
                                         bool(AUTO_COLLECTION_FAST_MODE),
                                         int(AUTO_PEDESTRIAN_MIN_COUNT),
                                         int(AUTO_PEDESTRIAN_MAX_COUNT),
+                                        float(AUTO_PARKED_MIN_OCCUPANCY),
+                                        float(AUTO_PARKED_MAX_OCCUPANCY),
                                         AUTO_COLLECTION_SETTLE_TICKS,
                                     )
                                 )
@@ -6767,6 +7096,59 @@ def main():
                     auto_collect["sequence"] = []
                     print("\n[AUTO DONE] saved={}".format(auto_collect["saved"]))
                 else:
+                    if AUTO_RANDOM_PARKED_VEHICLES:
+                        # Move ego out of the lot so its previous pose cannot
+                        # make the next layout systematically leave one slot empty.
+                        destroy_auto_pedestrians(
+                            client,
+                            auto_collect.get("pedestrians", []),
+                        )
+                        auto_collect["pedestrians"] = []
+                        staging_transform = carla.Transform(
+                            carla.Location(x=SPAWN_X, y=SPAWN_Y, z=SPAWN_Z),
+                            carla.Rotation(yaw=SPAWN_YAW),
+                        )
+                        teleport_vehicle_for_auto_sample(vehicle, staging_transform)
+                        destroy_parked_vehicles(client, parked_vehicles)
+                        new_parked_vehicles, parked_layout_meta = (
+                            spawn_random_parked_vehicles(
+                                client,
+                                world,
+                                bp_lib,
+                                cfg=LIDAR_CONFIG,
+                                sample_index=auto_collect["saved"],
+                                previous_signature=auto_collect.get(
+                                    "last_parked_signature",
+                                    (),
+                                ),
+                            )
+                        )
+                        parked_vehicles[:] = new_parked_vehicles
+                        collector.parked_vehicles = parked_vehicles
+                        auto_collect["parked_layout_meta"] = parked_layout_meta
+                        auto_collect["last_parked_signature"] = tuple(
+                            parked_layout_meta.get("occupied_slot_ids", [])
+                        )
+                        # A forward sequence would otherwise reuse the same
+                        # parked scene. O mode promises a new scene per image.
+                        auto_collect["sequence"] = []
+                        auto_collect["obstacle_polygons"] = (
+                            collect_auto_collection_obstacle_polygons(
+                                world,
+                                vehicle,
+                                parked_vehicles,
+                                LIDAR_CONFIG,
+                                static_vehicle_objects=auto_static_vehicle_objects,
+                            )
+                        )
+                        if not parked_vehicles:
+                            auto_collect["enabled"] = False
+                            print(
+                                "\n[AUTO STOP] random parked-car spawn failed meta={}".format(
+                                    parked_layout_meta
+                                )
+                            )
+                            continue
                     if auto_collect.get("sequence"):
                         sequence_item = auto_collect["sequence"].pop(0)
                         candidate_transform = sequence_item.get("transform")
@@ -6793,12 +7175,19 @@ def main():
                     slot_id_for_cycle = str(candidate_meta.get("slot_id", "")) if isinstance(candidate_meta, dict) else ""
                     if slot_id_for_cycle:
                         auto_collect.setdefault("used_slot_ids", set()).add(slot_id_for_cycle)
+                    if isinstance(candidate_meta, dict):
+                        candidate_meta["random_parked_vehicles"] = dict(
+                            auto_collect.get("parked_layout_meta", {})
+                        )
                     auto_collect["last_meta"] = candidate_meta
                     if candidate_transform is None:
-                        auto_collect["enabled"] = False
                         auto_collect["sequence"] = []
                         auto_collect["failed_candidates"] += 1
-                        print("\n[AUTO STOP] no safe candidate found meta={}".format(candidate_meta))
+                        if AUTO_RANDOM_PARKED_VEHICLES:
+                            print("\n[AUTO RETRY] no safe candidate; rerolling parked cars meta={}".format(candidate_meta))
+                        else:
+                            auto_collect["enabled"] = False
+                            print("\n[AUTO STOP] no safe candidate found meta={}".format(candidate_meta))
                     else:
                         destroy_auto_pedestrians(
                             client,
@@ -6853,12 +7242,13 @@ def main():
                             loc = candidate_transform.location
                             yaw = candidate_transform.rotation.yaw
                             print(
-                                "\n[AUTO CANDIDATE] next={} mode={} pos=({:.2f},{:.2f}) yaw={:.1f} people={} tries={}".format(
+                                "\n[AUTO CANDIDATE] next={} mode={} pos=({:.2f},{:.2f}) yaw={:.1f} cars={} people={} tries={}".format(
                                     auto_collect["saved"] + 1,
                                     candidate_meta.get("mode", ""),
                                     loc.x,
                                     loc.y,
                                     yaw,
+                                    len(parked_vehicles),
                                     int(pedestrian_meta.get("spawned", 0)),
                                     candidate_meta.get("tries"),
                                 )
@@ -7007,6 +7397,12 @@ def main():
                         )
                         auto_collect["saved"] += 1
                         auto_collect["pedestrian_spawned_total"] += pedestrian_count
+                        auto_collect["parked_vehicle_observations_total"] += int(
+                            (auto_collect.get("parked_layout_meta") or {}).get(
+                                "spawned",
+                                len(parked_vehicles),
+                            )
+                        )
                         destroy_auto_pedestrians(
                             client,
                             auto_collect.get("pedestrians", []),
@@ -7021,9 +7417,10 @@ def main():
                                 1e-6,
                             )
                             print(
-                                "\n[AUTO PROGRESS] saved={}/{} people={} rate={:.2f} samples/s last_meta={}".format(
+                                "\n[AUTO PROGRESS] saved={}/{} parked_observations={} people={} rate={:.2f} samples/s last_meta={}".format(
                                     auto_collect["saved"],
                                     auto_collect["target"],
+                                    auto_collect["parked_vehicle_observations_total"],
                                     auto_collect["pedestrian_spawned_total"],
                                     auto_collect["saved"] / elapsed,
                                     auto_collect.get("last_meta", {}),
@@ -7059,9 +7456,10 @@ def main():
             view_text = f"[{VIEW_NAMES[view_mode]}]"
             side_text = f"SAVE:{collector.side}"
             auto_text = (
-                "AUTO:{}/{} PEOPLE:{}".format(
+                "AUTO:{}/{} CARS:{} PEOPLE:{}".format(
                     auto_collect["saved"],
                     auto_collect["target"],
+                    len(parked_vehicles),
                     auto_collect["pedestrian_spawned_total"],
                 )
                 if auto_collect["enabled"] else "AUTO:OFF"
@@ -7128,8 +7526,7 @@ def main():
             collision_sensor.destroy()
         for cam in avm_cameras.values():
             cam.destroy()
-        for parked in parked_vehicles:
-            parked.destroy()
+        destroy_parked_vehicles(client, parked_vehicles)
         vehicle.destroy()
         world.apply_settings(original_settings)
         pygame.quit()

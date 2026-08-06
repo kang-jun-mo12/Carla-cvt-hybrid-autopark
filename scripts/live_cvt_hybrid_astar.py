@@ -10,9 +10,15 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from advanced_parking_planners import (
+    PLANNER_HYBRID_ASTAR,
+    PLANNER_LI_ITERATIVE_OCP,
+    create_parking_planner,
+    normalize_planner_algorithm,
+    planner_display_name,
+)
 from hybrid_astar_8ch_bev import (
     BEV_SIZE,
-    HybridAStarPlanner,
     PlannerConfig,
     VehicleConfig,
     angle_error,
@@ -112,6 +118,7 @@ def obstacle_mask_from_prediction(
     vehicle,
     bev_cfg=None,
     lidar_clearance_mode="safety",
+    legacy_hope_ego_cleanup=False,
 ):
     bev_cfg = dict(DEFAULT_BEV_CFG if bev_cfg is None else bev_cfg)
     seg = prediction.get("seg_mask")
@@ -134,6 +141,36 @@ def obstacle_mask_from_prediction(
                 iterations=1,
             )
 
+    # Remove the ego vehicle only from the dense CVT segmentation channel.
+    # This must happen *before* explicit CVT boxes and semantic-LiDAR returns
+    # are restored below.  Clearing the same rectangle at the end used to
+    # erase the bumper of a genuinely separate vehicle parked within roughly
+    # half a metre of the ego body, making a forward HOPE action look safe.
+    rows = np.linspace(
+        float(bev_cfg["x_max"]),
+        float(bev_cfg["x_min"]),
+        BEV_SIZE,
+        endpoint=False,
+    )
+    cols = np.linspace(
+        float(bev_cfg["y_min"]),
+        float(bev_cfg["y_max"]),
+        BEV_SIZE,
+        endpoint=False,
+    )
+    ego_dense_self = (
+        (
+            np.abs(rows[:, None] - float(vehicle.bbox_center_x))
+            <= 0.5 * float(vehicle.length) + 0.15
+        )
+        & (
+            np.abs(cols[None, :] - float(vehicle.bbox_center_y))
+            <= 0.5 * float(vehicle.width) + 0.15
+        )
+    )
+    if not bool(legacy_hope_ego_cleanup):
+        obstacle[ego_dense_self] = 0
+
     target_polygon = np.asarray(target.get("polygon_xy") or [], dtype=np.float64).reshape((-1, 2))
     # A slot classified as free can still contain a thin vehicle-segmentation
     # halo from the cars parked on either side.  Remove only that dense-mask
@@ -151,7 +188,20 @@ def obstacle_mask_from_prediction(
             if len(polygon) < 3:
                 continue
             center = polygon.mean(axis=0)
-            if abs(float(center[0])) <= 0.5 * vehicle.length + 0.8 and abs(float(center[1])) <= 0.5 * vehicle.width + 0.8:
+            # Suppress only a box centred on the ego actor itself.  The former
+            # half-body-plus-0.8 m test could discard a real vehicle whose
+            # centre happened to be close during a bumper-to-bumper start.
+            if bool(legacy_hope_ego_cleanup):
+                is_ego_box = bool(
+                    abs(float(center[0])) <= 0.5 * vehicle.length + 0.8
+                    and abs(float(center[1])) <= 0.5 * vehicle.width + 0.8
+                )
+            else:
+                is_ego_box = bool(
+                    abs(float(center[0]) - float(vehicle.bbox_center_x)) <= 0.75
+                    and abs(float(center[1]) - float(vehicle.bbox_center_y)) <= 0.60
+                )
+            if is_ego_box:
                 continue
             key = tuple(np.round(polygon.reshape(-1), 2).tolist())
             if key in seen:
@@ -244,13 +294,21 @@ def obstacle_mask_from_prediction(
             _fill_polygon(vehicle_lidar, target_polygon, bev_cfg, 0)
         obstacle = np.maximum(obstacle, vehicle_lidar)
 
-    rows = np.linspace(float(bev_cfg["x_max"]), float(bev_cfg["x_min"]), BEV_SIZE, endpoint=False)
-    cols = np.linspace(float(bev_cfg["y_min"]), float(bev_cfg["y_max"]), BEV_SIZE, endpoint=False)
-    ego_clear = (
-        (np.abs(rows[:, None] - vehicle.bbox_center_x) <= 0.5 * vehicle.length + 0.55)
-        & (np.abs(cols[None, :] - vehicle.bbox_center_y) <= 0.5 * vehicle.width + 0.45)
-    )
-    obstacle[ego_clear] = 0
+    if bool(legacy_hope_ego_cleanup):
+        # Exact self-mask order used by caa_grid_cvt_live_20260802_185424.
+        # It intentionally clears the broad ego footprint after all explicit
+        # CVT and semantic-LiDAR layers have been merged.
+        ego_clear = (
+            (
+                np.abs(rows[:, None] - vehicle.bbox_center_x)
+                <= 0.5 * vehicle.length + 0.55
+            )
+            & (
+                np.abs(cols[None, :] - vehicle.bbox_center_y)
+                <= 0.5 * vehicle.width + 0.45
+            )
+        )
+        obstacle[ego_clear] = 0
     return obstacle.astype(bool)
 
 
@@ -338,11 +396,14 @@ def _goal_center_candidates(center, yaw, vehicle):
     return output
 
 
-def _failed(message, target=None):
+def _failed(message, target=None, planner_algorithm=PLANNER_HYBRID_ASTAR):
+    planner_algorithm = normalize_planner_algorithm(planner_algorithm)
     return {
         "ok": False,
         "trackable": False,
         "planner_kind": "precise_hybrid_astar_terminal_dock",
+        "planner_algorithm": planner_algorithm,
+        "planner_display_name": planner_display_name(planner_algorithm),
         "message": str(message),
         "path_xy": [],
         "rear_path_xy": [],
@@ -744,19 +805,35 @@ def plan_live_cvt_prediction(
     force_topology_first=False,
     compare_opposite_start=True,
     goal_yaw_override_deg=None,
+    planner_algorithm=PLANNER_HYBRID_ASTAR,
 ):
-    """Generate an exact ego-frame parking path from one live CVT result."""
+    """Generate an exact ego-frame parking path with the selected planner."""
+    planner_algorithm = normalize_planner_algorithm(planner_algorithm)
+
+    def make_planner(vehicle, config, obstacle_mask, **kwargs):
+        return create_parking_planner(
+            planner_algorithm,
+            vehicle,
+            config,
+            obstacle_mask,
+            **kwargs
+        )
+
     if prediction is None:
-        return _failed("no CVT prediction")
+        return _failed("no CVT prediction", planner_algorithm=planner_algorithm)
     target = target_slot if target_slot is not None else select_target_slot(prediction)
     if target is None:
-        return _failed("no free parking slot")
+        return _failed("no free parking slot", planner_algorithm=planner_algorithm)
     if bool(target.get("occupied", False)):
-        return _failed("no free parking slot; occupied fallback is forbidden for auto parking", target)
+        return _failed(
+            "no free parking slot; occupied fallback is forbidden for auto parking",
+            target,
+            planner_algorithm,
+        )
     polygon = target.get("polygon_xy") or []
     center = target.get("center_xy") or []
     if len(polygon) < 3 or len(center) < 2:
-        return _failed("target slot has no valid geometry", target)
+        return _failed("target slot has no valid geometry", target, planner_algorithm)
 
     bev_cfg = dict(DEFAULT_BEV_CFG if bev_cfg is None else bev_cfg)
     vehicle = vehicle_config_from_live_specs(vehicle_specs)
@@ -915,7 +992,41 @@ def plan_live_cvt_prediction(
         if remaining <= 0.05:
             break
         goal = vehicle.center_to_rear(float(candidate_center[0]), float(candidate_center[1]), float(yaw))
-        if far_edge_route:
+        if planner_algorithm == PLANNER_LI_ITERATIVE_OCP:
+            # Algorithm 3 needs one coherent budget shared by FTHA and all
+            # warm-started corridor/OCP iterations.  Splitting the common
+            # near-slot pass into 0.65--1.25 s fragments prevents the NLP
+            # from reaching its periodic terminal-yaw constraint.
+            candidate_budget = max(0.20, remaining)
+            config = PlannerConfig(
+                max_time_s=candidate_budget,
+                max_expansions=120000,
+                analytic_refine_expansions=max(
+                    80,
+                    min(1200, int(round(240.0 * candidate_budget))),
+                ),
+                terminal_dock_enabled=False,
+                terminal_candidate_total_time_multiplier=1.0,
+            )
+            planner = make_planner(
+                vehicle,
+                config,
+                physical_obstacle,
+                terminal_obstacle_mask=physical_obstacle,
+            )
+            result = planner.plan_with_terminal_dock(
+                start,
+                goal,
+                start_direction=start_direction,
+            )
+            search_profile = "li_ftha_iterative_corridor_ocp"
+            collision_policy = {
+                "approach": "paper_two_disc_corridor_plus_exact_rectangle_validation",
+                "terminal": "paper_ocp_exact_endpoint",
+                "physical_vehicle_footprint_preserved": True,
+                "paper_algorithm_3": True,
+            }
+        elif far_edge_route:
             candidate_budget = min(
                 remaining,
                 max(15.0, 0.50 * total_budget_s),
@@ -929,7 +1040,7 @@ def plan_live_cvt_prediction(
                 np.ones((3, 3), dtype=np.uint8),
                 iterations=1,
             ).astype(bool)
-            planner = HybridAStarPlanner(
+            planner = make_planner(
                 vehicle,
                 config,
                 topology_obstacle,
@@ -967,7 +1078,7 @@ def plan_live_cvt_prediction(
                 terminal_candidate_min_time_s=0.45,
                 terminal_prefer_shortest_first=prefer_shortest_terminal,
             )
-            planner = HybridAStarPlanner(vehicle, config, obstacle)
+            planner = make_planner(vehicle, config, obstacle)
             result = planner.plan_with_terminal_dock(start, goal, start_direction=start_direction)
             search_profile = "quality_precise"
             collision_policy = {
@@ -1001,7 +1112,7 @@ def plan_live_cvt_prediction(
                 config.terminal_prefer_shortest_first = (
                     prefer_shortest_terminal
                 )
-                planner = HybridAStarPlanner(vehicle, config, obstacle)
+                planner = make_planner(vehicle, config, obstacle)
                 result = planner.plan_with_terminal_dock(start, goal, start_direction=start_direction)
                 if result.success:
                     search_profile = "wide_detour_feasible"
@@ -1041,7 +1152,7 @@ def plan_live_cvt_prediction(
                             np.ones((3, 3), dtype=np.uint8),
                             iterations=1,
                         ).astype(bool)
-                    planner = HybridAStarPlanner(
+                    planner = make_planner(
                         vehicle,
                         config,
                         recovery_obstacle,
@@ -1128,7 +1239,7 @@ def plan_live_cvt_prediction(
                         refinement_config.heuristic_inflation = 0.0
                         refinement_config.proximity_distance = 0.55
                         refinement_config.proximity_cost = 0.40
-                    refinement_planner = HybridAStarPlanner(
+                    refinement_planner = make_planner(
                         vehicle,
                         refinement_config,
                         refinement_obstacle,
@@ -1257,7 +1368,7 @@ def plan_live_cvt_prediction(
                 safer_config.terminal_prefer_shortest_first = (
                     prefer_shortest_terminal
                 )
-                safer_result = HybridAStarPlanner(
+                safer_result = make_planner(
                     safer_vehicle,
                     safer_config,
                     safer_obstacle,
@@ -1327,7 +1438,7 @@ def plan_live_cvt_prediction(
                             prefer_shortest_terminal
                         )
                         raster_safer_config.gear_switch_cost = 12.0
-                        raster_safer_result = HybridAStarPlanner(
+                        raster_safer_result = make_planner(
                             safer_vehicle,
                             raster_safer_config,
                             raster_safer_obstacle,
@@ -1447,7 +1558,7 @@ def plan_live_cvt_prediction(
             rescue_config.terminal_prefer_shortest_first = (
                 prefer_shortest_terminal
             )
-            rescue_planner = HybridAStarPlanner(
+            rescue_planner = make_planner(
                 rescue_vehicle,
                 rescue_config,
                 rescue_obstacle,
@@ -1528,7 +1639,7 @@ def plan_live_cvt_prediction(
                     safer_rescue_config.terminal_prefer_shortest_first = (
                         prefer_shortest_terminal
                     )
-                    safer_rescue_result = HybridAStarPlanner(
+                    safer_rescue_result = make_planner(
                         safer_rescue_vehicle,
                         safer_rescue_config,
                         safer_rescue_obstacle,
@@ -1695,7 +1806,7 @@ def plan_live_cvt_prediction(
                 opposite_boundary_m is not None
                 and float(opposite_boundary_m) > 25.0
             )
-            trackability_result = HybridAStarPlanner(
+            trackability_result = make_planner(
                 trackable_vehicle,
                 trackability_config,
                 trackable_obstacle,
@@ -1773,9 +1884,20 @@ def plan_live_cvt_prediction(
         final = result.states[-1]
         final_corners = vehicle.corners_from_rear(float(final[0]), float(final[1]), float(final[2]))
         inside = all(point_in_polygon(corner, polygon, tolerance=0.18) for corner in final_corners)
-        dock_ok = (
-            result.terminal_dock.get("mode") == "aligned_zero_steer_reverse"
-            and float(result.terminal_dock.get("distance_m", 0.0)) + 1e-6 >= config.terminal_dock_min_length_m
+        dock_ok = bool(
+            (
+                planner_algorithm == PLANNER_LI_ITERATIVE_OCP
+                and result.terminal_dock.get("mode") == "paper_ocp_endpoint"
+                and float((result.validation or {}).get("position_error_m", float("inf")))
+                <= max(0.05, float(config.goal_xy_tolerance))
+                and float((result.validation or {}).get("yaw_error_deg", float("inf")))
+                <= max(3.0, float(config.goal_yaw_tolerance_deg))
+            )
+            or (
+                result.terminal_dock.get("mode") == "aligned_zero_steer_reverse"
+                and float(result.terminal_dock.get("distance_m", 0.0)) + 1e-6
+                >= config.terminal_dock_min_length_m
+            )
         )
         if not dock_ok:
             failures.append("terminal docking constraint was not satisfied")
@@ -1883,10 +2005,19 @@ def plan_live_cvt_prediction(
             if search_profile.startswith("wide_detour_")
             else "precise_hybrid_astar_terminal_dock"
         )
+        if planner_algorithm != PLANNER_HYBRID_ASTAR:
+            planner_kind = "{}_parking_developed_terminal_dock".format(
+                planner_algorithm
+            )
         payload = {
             "ok": True,
             "trackable": True,
             "planner_kind": planner_kind,
+            "planner_algorithm": planner_algorithm,
+            "planner_display_name": planner_display_name(
+                planner_algorithm
+            ),
+            "planner_diagnostics": dict(result.validation or {}),
             "parking_mode": "reverse_only",
             "reference_point": "rear_axle",
             "message": "{}: {}; quality={:.2f}".format(search_profile, result.message, quality_score),
@@ -1975,6 +2106,7 @@ def plan_live_cvt_prediction(
                 force_topology_first=False,
                 compare_opposite_start=False,
                 goal_yaw_override_deg=goal_yaw_override_deg,
+                planner_algorithm=planner_algorithm,
             )
 
             def execution_rank(plan):
@@ -2065,7 +2197,7 @@ def plan_live_cvt_prediction(
         # shell for this final direct route.  The full vehicle rectangle, a
         # 15 cm tracking margin, measured cells, and continuous collision
         # checks remain active.
-        planner = HybridAStarPlanner(
+        planner = make_planner(
             vehicle,
             config,
             direct_fallback_obstacle,
@@ -2093,7 +2225,7 @@ def plan_live_cvt_prediction(
             )
         )
         refinement_config.terminal_dock_enabled = False
-        refinement_planner = HybridAStarPlanner(
+        refinement_planner = make_planner(
             vehicle,
             refinement_config,
             direct_fallback_obstacle,
@@ -2170,7 +2302,18 @@ def plan_live_cvt_prediction(
         return {
             "ok": True,
             "trackable": True,
-            "planner_kind": "precise_hybrid_astar_selected_slot_fallback",
+            "planner_kind": (
+                "precise_hybrid_astar_selected_slot_fallback"
+                if planner_algorithm == PLANNER_HYBRID_ASTAR
+                else "{}_parking_developed_selected_slot_fallback".format(
+                    planner_algorithm
+                )
+            ),
+            "planner_algorithm": planner_algorithm,
+            "planner_display_name": planner_display_name(
+                planner_algorithm
+            ),
+            "planner_diagnostics": dict(result.validation or {}),
             "search_profile": (
                 "selected_slot_direct_guided_physical_clearance"
                 if direct_fallback_guided_refined
@@ -2262,6 +2405,7 @@ def plan_live_cvt_prediction(
             force_topology_first=False,
             compare_opposite_start=False,
             goal_yaw_override_deg=goal_yaw_override_deg,
+            planner_algorithm=planner_algorithm,
         )
         if opposite.get("trackable"):
             opposite["dual_start_direction_selection"] = True
@@ -2290,6 +2434,7 @@ def plan_live_cvt_prediction(
     failed = _failed(
         "reverse-only precise terminal docking failed: {}".format(detail),
         target,
+        planner_algorithm,
     )
     failed["elapsed_s"] = float(time.perf_counter() - started)
     failed["planning_budget_s"] = float(total_budget_s)

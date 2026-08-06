@@ -1,0 +1,1441 @@
+diff --git a/src/configs.py b/src/configs.py
+index a66bc00..cd0df16 100644
+--- a/src/configs.py
++++ b/src/configs.py
+@@ -7,14 +7,43 @@ import numpy as np
+ import torch
+ device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+ SEED = 42
++FAST_KINEMATICS = os.environ.get(
++    "HOPE_FAST_KINEMATICS", "0"
++).strip().lower() in ("1", "true", "yes", "on")
+ 
+ #########################
+ # vehicle
+-WHEEL_BASE = 2.8  # wheelbase
+-FRONT_HANG = 0.96  # front hang length
+-REAR_HANG = 0.93  # rear hang length
++VEHICLE_PROFILE = os.environ.get("HOPE_VEHICLE_PROFILE", "original").strip().lower()
++
++if VEHICLE_PROFILE == "original":
++    WHEEL_BASE = 2.8  # wheelbase
++    FRONT_HANG = 0.96  # front hang length
++    REAR_HANG = 0.93  # rear hang length
++    WIDTH = 1.94  # width
++    MAX_STEER = 0.75
++elif VEHICLE_PROFILE == "tesla_model3":
++    # Measured from the CARLA vehicle.tesla.model3 blueprint used by this
++    # project.  HOPE's state origin is the rear-axle centre, so the CARLA
++    # bounding box is converted to front/rear overhangs in that frame.
++    WHEEL_BASE = 3.004647
++    REAR_HANG = 0.98025278
++    FRONT_HANG = 0.80687972
++    WIDTH = 2.16345
++
++    # Convert CARLA's maximum inner-wheel angle into the equivalent bicycle
++    # steering angle used by HOPE's kinematic single-track model.
++    _FRONT_TRACK = 1.666828
++    _INNER_WHEEL_MAX_STEER = np.deg2rad(70.0 * 0.98)
++    _INNER_TURN_RADIUS = WHEEL_BASE / np.tan(_INNER_WHEEL_MAX_STEER)
++    _CENTER_TURN_RADIUS = _INNER_TURN_RADIUS + 0.5 * _FRONT_TRACK
++    MAX_STEER = float(np.arctan(WHEEL_BASE / _CENTER_TURN_RADIUS))
++else:
++    raise ValueError(
++        "unknown HOPE_VEHICLE_PROFILE={!r}; expected 'original' or "
++        "'tesla_model3'".format(VEHICLE_PROFILE)
++    )
++
+ LENGTH = WHEEL_BASE+FRONT_HANG+REAR_HANG
+-WIDTH = 1.94  # width
+ 
+ from shapely.geometry import LinearRing
+ VehicleBox = LinearRing([
+@@ -30,7 +59,7 @@ COLOR_POOL = [
+ ]
+ 
+ VALID_SPEED = [-2.5, 2.5]
+-VALID_STEER = [-0.75, 0.75]
++VALID_STEER = [-MAX_STEER, MAX_STEER]
+ VALID_ACCEL = [-1.0, 1.0]
+ VALID_ANGULAR_SPEED = [-0.5, 0.5]
+ 
+@@ -86,8 +115,9 @@ TRAJ_COLOR_LOW = (10, 10, 10, 255)
+ TRAJ_RENDER_LEN = 20
+ TRAJ_COLORS = list(map(tuple,np.linspace(\
+     np.array(TRAJ_COLOR_LOW), np.array(TRAJ_COLOR_HIGH), TRAJ_RENDER_LEN, endpoint=True, dtype=np.uint8)))
+-OBS_W = 256
+-OBS_H = 256
++OBS_W = 200
++OBS_H = 200
++BEV_SIZE_METERS = 20.0
+ VIDEO_W = 600
+ VIDEO_H = 400
+ WIN_W = 500
+@@ -100,7 +130,10 @@ USE_LIDAR = True
+ USE_IMG = True
+ USE_ACTION_MASK = True
+ MAX_DIST_TO_DEST = 20
+-K = 12 # the render scale
++# Match the CARLA CVT contract exactly at the simulator boundary:
++# 20 m / 200 px = 0.1 m per raw cell. The observation processor then
++# resizes this ego-centred crop to HOPE's 64 x 64 policy input.
++K = OBS_W / BEV_SIZE_METERS # pixels per metre at the raw render resolution
+ RS_MAX_DIST = 10
+ RENDER_TRAJ = True
+ 
+@@ -194,4 +227,4 @@ CONFIGS_ACTION = {
+     'n_hidden_layers':4,
+     'n_action':len(discrete_actions),
+     'discrete_actions':discrete_actions
+-}
+\ No newline at end of file
++}
+diff --git a/src/env/car_parking_base.py b/src/env/car_parking_base.py
+index b8f00d2..f3dca64 100644
+--- a/src/env/car_parking_base.py
++++ b/src/env/car_parking_base.py
+@@ -7,6 +7,7 @@ import sys
+ sys.path.append("../")
+ from typing import Optional, Union
+ import math
++import os
+ from typing import OrderedDict
+ import random
+ 
+@@ -53,6 +54,9 @@ class CarParking(gym.Env):
+         use_lidar_observation: bool =USE_LIDAR,
+         use_img_observation: bool=USE_IMG,
+         use_action_mask: bool=USE_ACTION_MASK,
++        fast_ego_render: Optional[bool]=None,
++        fast_kinematics: Optional[bool]=None,
++        shared_action_filter=None,
+     ):
+         super().__init__()
+ 
+@@ -60,6 +64,11 @@ class CarParking(gym.Env):
+         self.use_lidar_observation = use_lidar_observation
+         self.use_img_observation = use_img_observation
+         self.use_action_mask = use_action_mask
++        if fast_ego_render is None:
++            fast_ego_render = os.environ.get(
++                "HOPE_FAST_EGO_RENDER", "0"
++            ).strip().lower() in ("1", "true", "yes", "on")
++        self.fast_ego_render = bool(fast_ego_render)
+         self.render_mode = "human" if render_mode is None else render_mode
+         self.fps = fps
+         self.screen: Optional[pygame.Surface] = None
+@@ -69,13 +78,22 @@ class CarParking(gym.Env):
+         self.t = 0.0
+         self.k = None
+         self.level = MAP_LEVEL
++        self._fast_observation_surface = None
++        self._static_render_polygons = None
+         self.tgt_repr_size = 5 # relative_distance, cos(theta), sin(theta), cos(phi), sin(phi)
+ 
+         if self.level in ['Normal', 'Complex', 'Extrem']:
+             self.map = ParkingMapNormal(self.level)
+         elif self.level == 'dlp':
+             self.map = ParkingMapDLP()
+-        self.vehicle = Vehicle(n_step=NUM_STEP, step_len=STEP_LENGTH)
++        if fast_kinematics is None:
++            fast_kinematics = FAST_KINEMATICS
++        self.fast_kinematics = bool(fast_kinematics)
++        self.vehicle = Vehicle(
++            n_step=NUM_STEP,
++            step_len=STEP_LENGTH,
++            fast_kinematics=self.fast_kinematics,
++        )
+         self.lidar = LidarSimlator(LIDAR_RANGE, LIDAR_NUM)
+         self.reward = 0.0
+         self.prev_reward = 0.0
+@@ -88,14 +106,22 @@ class CarParking(gym.Env):
+        
+         self.observation_space = {}
+         if self.use_action_mask:
+-            self.action_filter = ActionMask()
++            # Live CARLA inference reconstructs the scene every 0.5 s.  The
++            # ActionMask lookup geometry depends only on the fixed Tesla
++            # profile, so sharing this immutable precomputation preserves the
++            # released calculation while avoiding a costly rebuild per frame.
++            self.action_filter = (
++                shared_action_filter
++                if shared_action_filter is not None
++                else ActionMask()
++            )
+             self.observation_space['action_mask'] = spaces.Box(low=0, high=1, 
+                 shape=(N_DISCRETE_ACTION,), dtype=np.float64
+             )
+         if self.use_img_observation:
+             self.img_processor = Obs_Processor()
+             self.observation_space['img'] = spaces.Box(low=0, high=255, 
+-                shape=(OBS_W//self.img_processor.downsample_rate, OBS_H//self.img_processor.downsample_rate, 
++                shape=(self.img_processor.output_width, self.img_processor.output_height,
+                 self.img_processor.n_channels), dtype=np.uint8
+             )
+             self.raw_img_shape = (OBS_W, OBS_H, 3)
+@@ -134,7 +160,19 @@ class CarParking(gym.Env):
+             self.set_level(level)
+         initial_state = self.map.reset(case_id, data_dir)
+         self.vehicle.reset(initial_state)
++        # Live CARLA reconstructs the rolling scene every 0.5 s, but the
++        # released training RGB includes the latest 20 vehicle boxes. A fixed
++        # live map may therefore provide world-consistent history already
++        # expressed in the current ego frame. Keep tmp_trajectory untouched:
++        # it records only motion generated by the current policy decision.
++        render_history = list(
++            getattr(self.map, "render_history", None) or []
++        )
++        if render_history:
++            render_history[-1] = self.vehicle.state
++            self.vehicle.trajectory = render_history[-TRAJ_RENDER_LEN:]
+         self.matrix = self.coord_transform_matrix()
++        self._cache_static_render_polygons()
+         return self.step()[0]
+ 
+     def coord_transform_matrix(self) -> list:
+@@ -319,6 +357,79 @@ class CarParking(gym.Env):
+                 pygame.draw.polygon(
+                     surface, TRAJ_COLORS[-(render_len-i)], self._coord_transform(vehicle_box))
+ 
++    @staticmethod
++    def _geometry_coords(geometry) -> np.ndarray:
++        if isinstance(geometry, Area):
++            geometry = geometry.shape
++        return np.asarray(geometry.coords, dtype=np.float64)
++
++    def _cache_static_render_polygons(self):
++        """Cache world-coordinate vertices for geometry that is fixed per episode."""
++        polygons = []
++        for obstacle in self.map.obstacles:
++            polygons.append((OBSTACLE_COLOR, self._geometry_coords(obstacle), 0))
++        polygons.append((START_COLOR, self._geometry_coords(self.map.start_box), 1))
++        polygons.append((DEST_COLOR, self._geometry_coords(self.map.dest_box), 0))
++        self._static_render_polygons = polygons
++
++    def _ego_pixel_coords(self, geometry, transform=None) -> list:
++        """Transform world geometry directly into the ego-aligned BEV crop."""
++        coords = self._geometry_coords(geometry)
++        return self._ego_pixel_coords_from_array(coords, transform)
++
++    def _ego_render_transform(self):
++        centroid = self.vehicle.box.centroid
++        angle = self.vehicle.state.heading
++        return (
++            np.asarray([centroid.x, centroid.y], dtype=np.float64),
++            math.cos(angle),
++            math.sin(angle),
++        )
++
++    @staticmethod
++    def _ego_pixel_coords_from_array(coords: np.ndarray, transform) -> list:
++        center, cos_angle, sin_angle = transform
++        relative = coords - center
++        pixel_x = K * (
++            relative[:, 0] * cos_angle + relative[:, 1] * sin_angle
++        ) + OBS_W * 0.5
++        pixel_y = K * (
++            -relative[:, 0] * sin_angle + relative[:, 1] * cos_angle
++        ) + OBS_H * 0.5
++        return np.stack((pixel_x, pixel_y), axis=1).tolist()
++
++    def _get_img_observation_fast(self):
++        """Render the ego crop directly, avoiding a 500 px canvas and rotation."""
++        if self._fast_observation_surface is None:
++            self._fast_observation_surface = pygame.Surface((OBS_W, OBS_H))
++        surface = self._fast_observation_surface
++        surface.fill(BG_COLOR)
++        transform = self._ego_render_transform()
++
++        if self._static_render_polygons is None:
++            self._cache_static_render_polygons()
++        for color, coords, width in self._static_render_polygons:
++            pygame.draw.polygon(
++                surface, color, self._ego_pixel_coords_from_array(coords, transform), width=width
++            )
++
++        pygame.draw.polygon(
++            surface, self.vehicle.color, self._ego_pixel_coords(self.vehicle.box, transform)
++        )
++
++        if RENDER_TRAJ and len(self.vehicle.trajectory) > 1:
++            render_len = min(len(self.vehicle.trajectory), TRAJ_RENDER_LEN)
++            for i in range(render_len):
++                vehicle_box = self.vehicle.trajectory[-(render_len-i)].create_box()
++                pygame.draw.polygon(
++                    surface,
++                    TRAJ_COLORS[-(render_len-i)],
++                    self._ego_pixel_coords(vehicle_box, transform),
++                )
++
++        obs_str = pygame.image.tostring(surface, "RGB")
++        return np.frombuffer(obs_str, dtype=np.uint8).reshape(self.raw_img_shape)
++
+     def _get_img_observation(self, surface: pygame.Surface):
+         angle = self.vehicle.state.heading
+         old_center = surface.get_rect().center
+@@ -359,7 +470,7 @@ class CarParking(gym.Env):
+ 
+         Returns
+         ------
+-        processed img (np.ndarray): shape (OBS_W//downsample_rate, OBS_H//downsample_rate, n_channels )
++        processed img (np.ndarray): shape (64, 64, n_channels)
+         '''
+         processed_img = self.img_processor.process_img(img)
+         return processed_img
+@@ -377,7 +488,7 @@ class CarParking(gym.Env):
+         rel_angle = math.atan2(dest_pos[1]-ego_pos[1], dest_pos[0]-ego_pos[0]) - ego_pos[2]
+         rel_dest_heading = dest_pos[2] - ego_pos[2]
+         tgt_repr = np.array([rel_distance, math.cos(rel_angle), math.sin(rel_angle),\
+-            math.cos(rel_dest_heading), math.cos(rel_dest_heading)])
++            math.cos(rel_dest_heading), math.sin(rel_dest_heading)])
+         return tgt_repr 
+ 
+     def render(self, mode: str = "human"):
+@@ -388,25 +499,35 @@ class CarParking(gym.Env):
+             display_flags = pygame.SHOWN
+         else:
+             display_flags = pygame.HIDDEN
++        use_fast_observation = self.fast_ego_render and mode == "rgb_array"
+         if self.screen is None:
+             pygame.init()
+             pygame.display.init()
+-            self.screen = pygame.display.set_mode((WIN_W, WIN_H), flags = display_flags)
++            if use_fast_observation:
++                self.screen = pygame.Surface((1, 1))
++            else:
++                self.screen = pygame.display.set_mode((WIN_W, WIN_H), flags = display_flags)
+         if self.clock is None:
+             self.clock = pygame.time.Clock()
+ 
+-        self._render(self.screen)
++        if not use_fast_observation:
++            self._render(self.screen)
+         observation = {'img':None, 'lidar':None, 'target':None, 'action_mask':None}
+         if self.use_img_observation:
+-            raw_observation = self._get_img_observation(self.screen)
++            if use_fast_observation:
++                raw_observation = self._get_img_observation_fast()
++            else:
++                raw_observation = self._get_img_observation(self.screen)
+             observation['img'] = self._process_img_observation(raw_observation)
+         if self.use_lidar_observation:
+             observation['lidar'] = self._get_lidar_observation()
+         if self.use_action_mask:
+             observation['action_mask'] = self.action_filter.get_steps(observation['lidar'])
+         observation['target'] = self._get_targt_repr()
+-        pygame.display.update()
+-        self.clock.tick(self.fps)
++        if mode == "human":
++            pygame.display.update()
++        if self.fps > 0:
++            self.clock.tick(self.fps)
+         
+         return observation
+ 
+diff --git a/src/env/observation_processor.py b/src/env/observation_processor.py
+index df2f97d..59955e2 100644
+--- a/src/env/observation_processor.py
++++ b/src/env/observation_processor.py
+@@ -5,20 +5,24 @@ from configs import *
+     
+ class Obs_Processor():
+     def __init__(self) -> None:
+-        self.downsample_rate = 4
++        self.output_width = 64
++        self.output_height = 64
+         self.n_channels = 3
+ 
+     def process_img(self, img):
+         processed_img = self.change_bg_color(img)
+-        processed_img = cv2.resize(processed_img, (img.shape[0]//self.downsample_rate, img.shape[1]//self.downsample_rate))
++        processed_img = cv2.resize(
++            processed_img,
++            (self.output_width, self.output_height),
++            interpolation=cv2.INTER_AREA,
++        )
+         processed_img = processed_img/255.0
+ 
+         return processed_img
+ 
+     def change_bg_color(self, img):
+         processed_img = img.copy()
+-        bg_pos = img==BG_COLOR[:3]
+-        bg_pos = (np.sum(bg_pos,axis=-1) == 3)
++        bg_pos = np.all(img == BG_COLOR[:3], axis=-1)
+         processed_img[bg_pos] = (0,0,0)
+         return processed_img
+-    
+\ No newline at end of file
++    
+diff --git a/src/env/vehicle.py b/src/env/vehicle.py
+index ca6c7ac..79d5566 100644
+--- a/src/env/vehicle.py
++++ b/src/env/vehicle.py
+@@ -1,6 +1,7 @@
+ from typing import Callable, List
+ from enum import Enum
+ import copy
++import math
+ 
+ import numpy as np
+ from shapely.geometry import Point, LinearRing
+@@ -56,7 +57,8 @@ class KSModel(object):
+         step_len: float,
+         n_step: int,
+         speed_range: list,
+-        angle_range: list
++        angle_range: list,
++        fast_kinematics: bool = FAST_KINEMATICS,
+     ):
+         self.wheel_base = wheel_base
+         self.step_len = step_len
+@@ -64,6 +66,32 @@ class KSModel(object):
+         self.speed_range = speed_range
+         self.angle_range = angle_range
+         self.mini_iter = 20
++        self.fast_kinematics = fast_kinematics
++
++    def _step_closed_form(self, state: State, action: list, step_time: int) -> State:
++        """Evaluate the released Euler substeps as a closed trigonometric sum."""
++        steer = float(np.clip(action[0], *self.angle_range))
++        speed = float(np.clip(action[1], *self.speed_range))
++        x, y = state.loc.x, state.loc.y
++        heading = state.heading
++        iterations = int(step_time) * self.mini_iter
++        distance_step = speed * self.step_len / self.mini_iter
++        heading_step = (
++            speed * math.tan(steer) / self.wheel_base
++            * self.step_len / self.mini_iter
++        )
++        if abs(heading_step) < 1.0e-12:
++            x += iterations * distance_step * math.cos(heading)
++            y += iterations * distance_step * math.sin(heading)
++        else:
++            ratio = math.sin(iterations * heading_step * 0.5) / math.sin(
++                heading_step * 0.5
++            )
++            middle_heading = heading + (iterations - 1) * heading_step * 0.5
++            x += distance_step * ratio * math.cos(middle_heading)
++            y += distance_step * ratio * math.sin(middle_heading)
++        heading += iterations * heading_step
++        return State([x, y, heading, speed, steer])
+ 
+ 
+     def step(self, state: State, action: list, step_time:int=NUM_STEP) -> State:
+@@ -77,6 +105,9 @@ class KSModel(object):
+                 (physics simulation step length : rendering step length).
+ 
+         """
++        if self.fast_kinematics:
++            return self._step_closed_form(state, action, step_time)
++
+         new_state = copy.deepcopy(state)
+         x, y = new_state.loc.x, new_state.loc.y
+         steer, speed = action
+@@ -105,7 +136,8 @@ class Vehicle:
+         step_len: float = STEP_LENGTH,
+         n_step: int = NUM_STEP,
+         speed_range: list = VALID_SPEED, 
+-        angle_range: list = VALID_STEER
++        angle_range: list = VALID_STEER,
++        fast_kinematics: bool = FAST_KINEMATICS,
+     ) -> None:
+ 
+         self.initial_state: list = None
+@@ -113,7 +145,11 @@ class Vehicle:
+         self.box: LinearRing = None
+         self.trajectory: List[State] = []
+         self.kinetic_model: Callable = \
+-            KSModel(wheel_base, step_len, n_step, speed_range, angle_range)
++            KSModel(
++                wheel_base, step_len, n_step, speed_range, angle_range,
++                fast_kinematics=fast_kinematics,
++            )
++        self.fast_kinematics = fast_kinematics
+         self.color = COLOR_POOL[0]
+         self.v_max = None
+         self.v_min = None
+@@ -138,7 +174,12 @@ class Vehicle:
+         Args:
+             action (list): [steer, speed]
+         """
+-        prev_info = copy.deepcopy((self.state, self.box, self.v_max, self.v_min))
++        if self.fast_kinematics:
++            # State and LinearRing are replaced, not mutated, so references are
++            # sufficient for the one-step collision retreat operation.
++            prev_info = (self.state, self.box, self.v_max, self.v_min)
++        else:
++            prev_info = copy.deepcopy((self.state, self.box, self.v_max, self.v_min))
+         self.state = self.kinetic_model.step(self.state, action, step_time)
+         self.box = self.state.create_box()
+         self.trajectory.append(self.state)
+@@ -155,4 +196,4 @@ class Vehicle:
+             prev_info (tuple): (state, box, v_max, v_min)
+         '''
+         self.state, self.box, self.v_max, self.v_min = prev_info
+-        self.trajectory.pop(-1)
+\ No newline at end of file
++        self.trajectory.pop(-1)
+diff --git a/src/model/action_mask.py b/src/model/action_mask.py
+index 9844ad4..3572d63 100644
+--- a/src/model/action_mask.py
++++ b/src/model/action_mask.py
+@@ -169,12 +169,14 @@ class ActionMask():
+         '''
+         lidar_obs = np.clip(raw_lidar_obs, 0, 10) + self.vehicle_lidar_base
+         dist_obs = self._linear_interpolate(lidar_obs.reshape(-1), self.up_sample_rate).reshape(-1,1,1) # (lidar_num*upsample_rate, 1, 1)
+-        step_save = np.zeros_like(self.dist_star) # (lidar_num, n_action, n_iter)
+-        step_save[self.dist_star<=dist_obs] = 1
+-        step_save[self.dist_star>dist_obs] = 0
++        # The released implementation materialized a float64 0/1 tensor and
++        # filled it with two boolean-index assignments every observation.
++        # A boolean comparison is bit-for-bit equivalent for the downstream
++        # argmin/all operations and avoids that large allocation and writes.
++        step_save = self.dist_star <= dist_obs # (lidar_num, n_action, n_iter)
+         # find the first "0" on the last axis
+         max_step = np.argmin(step_save, axis=-1) # (lidar_num, n_action)
+-        max_step[np.sum(step_save, axis=-1) == self.n_iter] = self.n_iter
++        max_step[np.all(step_save, axis=-1)] = self.n_iter
+         
+         step_len = np.min(max_step, axis=0) # (n_action)
+ 
+@@ -224,4 +226,4 @@ class ActionMask():
+         prob_softmax = exp_prob / np.sum(exp_prob)
+         actions = np.arange(len(possible_actions))
+         action_chosen = np.random.choice(actions, p=prob_softmax)
+-        return possible_actions[action_chosen]
+\ No newline at end of file
++        return possible_actions[action_chosen]
+diff --git a/src/model/agent/parking_agent.py b/src/model/agent/parking_agent.py
+index 2cdae1b..89ec380 100644
+--- a/src/model/agent/parking_agent.py
++++ b/src/model/agent/parking_agent.py
+@@ -115,11 +115,11 @@ class ParkingAgent(object):
+     def push_memory(self, experience):
+         self.agent.push_memory(experience)
+ 
+-    def update(self,):
+-        return self.agent.update()
++    def update(self, *args, **kwargs):
++        return self.agent.update(*args, **kwargs)
+     
+     def save(self, *args, **kwargs ):
+         self.agent.save(*args, **kwargs )
+ 
+     def load(self, *args, **kwargs ):
+-        self.agent.load(*args, **kwargs)
+\ No newline at end of file
++        self.agent.load(*args, **kwargs)
+diff --git a/src/model/agent/sac_agent.py b/src/model/agent/sac_agent.py
+index 3e212a5..d3dc729 100644
+--- a/src/model/agent/sac_agent.py
++++ b/src/model/agent/sac_agent.py
+@@ -1,4 +1,7 @@
+ from copy import deepcopy
++import os
++import time
++import uuid
+ 
+ import torch
+ import torch.nn as nn
+@@ -12,6 +15,38 @@ from model.replay_memory import ReplayMemory
+ from model.state_norm import StateNorm
+ from model.action_mask import ActionMask
+ 
++
++def _atomic_torch_save(payload, path: str) -> str:
++    """Save without opening the OneDrive-synchronized destination directly."""
++    path = os.path.abspath(path)
++    directory = os.path.dirname(path)
++    os.makedirs(directory, exist_ok=True)
++    temporary = "{}.tmp-{}-{}".format(path, os.getpid(), uuid.uuid4().hex)
++    torch.save(payload, temporary)
++    last_error = None
++    for attempt in range(20):
++        try:
++            os.replace(temporary, path)
++            return path
++        except OSError as error:
++            last_error = error
++            time.sleep(min(1.0, 0.05 * (attempt + 1)))
++
++    # Do not terminate a multi-day training run if OneDrive keeps the canonical
++    # filename locked. Preserve the complete new checkpoint under a unique
++    # recovery name; a later save can update the canonical path.
++    recovery = "{}.recovery-{}-{}.pt".format(
++        os.path.splitext(path)[0], time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:8]
++    )
++    os.replace(temporary, recovery)
++    print(
++        "WARNING: checkpoint destination stayed locked; saved recovery checkpoint {} ({})".format(
++            recovery, last_error
++        ),
++        flush=True,
++    )
++    return recovery
++
+ class SACCriticAdapter(nn.Module):
+     def __init__(self, configs: dict, action_dim:int=2):
+         super().__init__()
+@@ -211,7 +246,13 @@ class SACAgent(AgentBase):
+         Args:
+             observations(tuple): (obs, action, reward, done, log_prob, next_obs)
+         '''
+-        obs, action, reward, done, log_prob, next_obs = deepcopy(observations)
++        obs, action, reward, done, log_prob, next_obs = observations
++        # StateNorm replaces modal arrays in the dictionary; it does not
++        # mutate the image/lidar buffers themselves. Shallow dictionary copies
++        # therefore preserve the released behavior without copying two RGB
++        # observations on every transition.
++        obs = dict(obs)
++        next_obs = dict(next_obs)
+         if self.configs.state_norm:
+             obs = self.state_normalize.state_norm(obs)
+             next_obs = self.state_normalize.state_norm(next_obs,update=True)
+@@ -260,16 +301,37 @@ class SACAgent(AgentBase):
+         log_prob = action_dist.log_prob(action_batch)
+         return action_batch, log_prob
+ 
+-    def update(self):
++    def reset_optimizer_states(self, actor=True, critic=True, alpha=True):
++        """Drop Adam momentum when resuming without the matching replay buffer."""
++        if actor:
++            self.actor_optimizer.state.clear()
++        if critic:
++            self.critic_optimizer1.state.clear()
++            self.critic_optimizer2.state.clear()
++        if alpha:
++            self.log_alpha_optimizer.state.clear()
++
++    def _set_actor_lr_scale(self, scale):
++        scale = float(np.clip(scale, 0.0, 1.0))
++        for group in self.actor_optimizer.param_groups:
++            group['lr'] = self.configs.lr_actor * scale
++
++    def update(self, update_actor=True, actor_lr_scale=1.0):
+         for _ in range(self.configs.mini_epoch):
+             batches = self.memory.sample(self.configs.batch_size)
+             state_batch = self.obs2tensor(batches["state"])
+-            action_batch = torch.FloatTensor(batches["action"]).to(self.device)
+-            rewards = torch.FloatTensor(np.array(batches["reward"])).unsqueeze(1)
++            action_batch = torch.as_tensor(
++                batches["action"], dtype=torch.float32, device=self.device
++            )
++            rewards = torch.as_tensor(
++                batches["reward"], dtype=torch.float32
++            ).unsqueeze(1)
+             reward_batch = self._reward_norm(rewards) \
+                 if self.configs.reward_norm else rewards
+             reward_batch = reward_batch.to(self.device)
+-            done_batch = torch.FloatTensor(batches["done"]).to(self.device).unsqueeze(1)
++            done_batch = torch.as_tensor(
++                batches["done"], dtype=torch.float32, device=self.device
++            ).unsqueeze(1)
+             next_state_batch = self.obs2tensor(batches["next_obs"])
+             
+             # soft Q loss
+@@ -295,36 +357,46 @@ class SACAgent(AgentBase):
+             q2_loss.backward()
+             self.critic_optimizer2.step()
+ 
+-            # freeze critic network
+-            for params in self.critic_net1.parameters():
+-                params.requires_grad = False
+-            for params in self.critic_net2.parameters():
+-                params.requires_grad = False
+-
+-            # policy loss
+-            action_, log_prob = self._get_action_and_log_prob(state_batch)
+-            log_prob = log_prob.sum(-1, keepdim=True)
+-            q1_value = self.critic_net1(state_batch, action_)
+-            q2_value = self.critic_net2(state_batch, action_)
+-            actor_loss = (self.alpha.detach() * log_prob - torch.min(q1_value, q2_value)).mean()
+-
+-            # update the actor network
+-            self.actor_optimizer.zero_grad()
+-            actor_loss.backward()
+-            self.actor_optimizer.step()
+-
+-            # unfreeze critic network
+-            for params in self.critic_net1.parameters():
+-                params.requires_grad = True
+-            for params in self.critic_net2.parameters():
+-                params.requires_grad = True
+-
+-            # optimize alpha
+-            if self.configs.learn_temperature:
+-                alpha_loss = (self.alpha * (-log_prob - self.configs.target_entropy).detach()).mean()
+-                self.log_alpha_optimizer.zero_grad()
+-                alpha_loss.backward()
+-                self.log_alpha_optimizer.step()
++            if update_actor:
++                # Keep the already-good resumed policy fixed while the new
++                # replay distribution is being learned by the critics, then
++                # ramp its learning rate instead of applying an abrupt update.
++                self._set_actor_lr_scale(actor_lr_scale)
++                for params in self.critic_net1.parameters():
++                    params.requires_grad = False
++                for params in self.critic_net2.parameters():
++                    params.requires_grad = False
++
++                action_, log_prob = self._get_action_and_log_prob(state_batch)
++                log_prob = log_prob.sum(-1, keepdim=True)
++                q1_value = self.critic_net1(state_batch, action_)
++                q2_value = self.critic_net2(state_batch, action_)
++                actor_loss = (self.alpha.detach() * log_prob - torch.min(q1_value, q2_value)).mean()
++
++                self.actor_optimizer.zero_grad()
++                actor_loss.backward()
++                self.actor_optimizer.step()
++
++                for params in self.critic_net1.parameters():
++                    params.requires_grad = True
++                for params in self.critic_net2.parameters():
++                    params.requires_grad = True
++
++                if self.configs.learn_temperature:
++                    alpha_loss = (self.alpha * (-log_prob - self.configs.target_entropy).detach()).mean()
++                    self.log_alpha_optimizer.zero_grad()
++                    alpha_loss.backward()
++                    self.log_alpha_optimizer.step()
++            else:
++                # Dashboard-only loss estimate; no Actor/temperature gradient.
++                with torch.no_grad():
++                    action_, log_prob = self._get_action_and_log_prob(state_batch)
++                    log_prob = log_prob.sum(-1, keepdim=True)
++                    q1_value = self.critic_net1(state_batch, action_)
++                    q2_value = self.critic_net2(state_batch, action_)
++                    actor_loss = (
++                        self.alpha.detach() * log_prob - torch.min(q1_value, q2_value)
++                    ).mean()
+ 
+             # soft update target networks
+             self._soft_update(self.critic_target_net1, self.critic_net1)
+@@ -334,6 +406,8 @@ class SACAgent(AgentBase):
+         # for debug
+         a = actor_loss.detach().cpu().numpy()
+         b = q1_loss.item()
++        self.actor_loss_list.append(float(actor_loss.detach().cpu().item()))
++        self.critic_loss_list.append(float(b))
+         return a, b
+ 
+     def save(self, path: str = None, params_only: bool = None) -> None:
+@@ -350,12 +424,12 @@ class SACAgent(AgentBase):
+                 checkpoint['log'] = self.log_std
+             checkpoint['state_norm'] = self.state_normalize # (self.state_mean, self.state_std, self.S, self.n_state)
+             checkpoint['optimizer'] = (self.actor_optimizer, self.critic_optimizer1, self.critic_optimizer2)
+-            torch.save(checkpoint, path)
++            saved_path = _atomic_torch_save(checkpoint, path)
+         else:
+-            torch.save(self, path)
++            saved_path = _atomic_torch_save(self, path)
+         
+         if self.verbose:
+-            print("Save current model to %s" % path)
++            print("Save current model to %s" % saved_path)
+ 
+     def load(self, path: str = None, params_only: bool = None) -> None:
+         """Load the model structure and corresponding parameters from a file.
+@@ -371,10 +445,13 @@ class SACAgent(AgentBase):
+                     item = checkpoint[name]
+ 
+             self.log_std.data.copy_(checkpoint['log']) 
++            if 'log_alpha' in checkpoint:
++                self.log_alpha.data.copy_(checkpoint['log_alpha'].detach())
+             
+             self.state_normalize = checkpoint['state_norm'] 
+-            if 'optimizer' in checkpoint.keys():
+-                self.actor_optimizer, self.critic_optimizer1, self.critic_optimizer2 = checkpoint['optimizer']
++            # Optimizer state_dicts are already restored through check_list.
++            # Replacing optimizers with pickled optimizer objects would bind
++            # them to stale deserialized Parameters instead of current nets.
+         else:
+             torch.load(self, path)
+         
+@@ -391,4 +468,4 @@ class SACAgent(AgentBase):
+         self.critic_target_net1 = deepcopy(self.critic_net1).to(self.device)
+         self.critic_net2.load_img_encoder(path, self.device, require_grad)
+         self.critic_target_net2 = deepcopy(self.critic_net2).to(self.device)
+-        print('Load pretrained image encoder from path: %s'%path)
+\ No newline at end of file
++        print('Load pretrained image encoder from path: %s'%path)
+diff --git a/src/model/replay_memory.py b/src/model/replay_memory.py
+index 6ca72f6..b3cebbc 100644
+--- a/src/model/replay_memory.py
++++ b/src/model/replay_memory.py
+@@ -16,20 +16,17 @@ class ReplayMemory(object):
+             self.memory[item].append(observations[i])
+ 
+     def get_items(self, idx_list: np.ndarray):
++        # Random indexing into deque is O(n). Snapshot each small fixed-size
++        # ring once, then gather from ordinary lists in O(batch_size). The
++        # released SAC/PPO agents already store and consume explicit next_obs,
++        # so the unused derived next_state batch is intentionally omitted.
++        snapshots = {item: list(self.memory[item]) for item in self.items}
+         batches = {}
+         for item in self.items:
+-            batches[item] = []
+-        batches["next_state"] = []
+-        for idx in idx_list:
+-            for item in self.items:
+-                batches[item].append(self.memory[item][idx])
+-            if idx == self.__len__()-1 or self.memory["done"][idx]:
+-                batches["next_state"].append(None)
+-            else:
+-                batches["next_state"].append(self.memory["state"][idx+1])
+-        for idx in batches.keys():
+-            if isinstance(batches[idx][0], np.ndarray):
+-                batches[idx] = np.array(batches[idx])
++            values = [snapshots[item][idx] for idx in idx_list]
++            if values and not isinstance(values[0], dict) and values[0] is not None:
++                values = np.asarray(values)
++            batches[item] = values
+         return batches
+ 
+     def sample(self, batch_size: int):
+@@ -46,5 +43,47 @@ class ReplayMemory(object):
+         for item in self.items:
+             self.memory[item].clear()
+ 
++    def state_dict(self):
++        """Pack many small transition arrays into contiguous arrays for saving."""
++        packed = {}
++        for item in self.items:
++            values = list(self.memory[item])
++            if item in ('state', 'next_obs'):
++                if values:
++                    packed[item] = {
++                        modal: np.stack([value[modal] for value in values], axis=0)
++                        for modal in values[0]
++                    }
++                else:
++                    packed[item] = {}
++            else:
++                packed[item] = np.asarray(values)
++        return {
++            'version': 1,
++            'capacity': self.memory['state'].maxlen,
++            'items': list(self.items),
++            'length': len(self),
++            'memory': packed,
++        }
++
++    def load_state_dict(self, state):
++        self.items = list(state['items'])
++        capacity = int(state['capacity'])
++        length = int(state['length'])
++        self.memory = {
++            item: deque([], maxlen=capacity) for item in self.items
++        }
++        packed = state['memory']
++        for index in range(length):
++            for item in self.items:
++                if item in ('state', 'next_obs'):
++                    value = {
++                        modal: values[index]
++                        for modal, values in packed[item].items()
++                    }
++                else:
++                    value = packed[item][index]
++                self.memory[item].append(value)
++
+     def __len__(self):
+-        return len(self.memory["state"])
+\ No newline at end of file
++        return len(self.memory["state"])
+diff --git a/src/train/train_HOPE_sac.py b/src/train/train_HOPE_sac.py
+index 2caa764..37b2ede 100644
+--- a/src/train/train_HOPE_sac.py
++++ b/src/train/train_HOPE_sac.py
+@@ -3,6 +3,10 @@ sys.path.append("..")
+ sys.path.append(".")
+ import time
+ import os
++import json
++import uuid
++import random
++from collections import deque
+ from shutil import copyfile
+ import argparse
+ 
+@@ -11,7 +15,7 @@ import matplotlib.pyplot as plt
+ import torch
+ from torch.utils.tensorboard import SummaryWriter
+ 
+-from model.agent.sac_agent import SACAgent as SAC
++from model.agent.sac_agent import SACAgent as SAC, _atomic_torch_save
+ from model.agent.parking_agent import ParkingAgent, RsPlanner
+ from env.car_parking_base import CarParking
+ from env.env_wrapper import CarParkingWrapper
+@@ -20,14 +24,109 @@ from evaluation.eval_utils import eval
+ from configs import *
+ 
+ 
++def _atomic_write_text(path, text):
++    """Keep OneDrive file locks from terminating a long training run."""
++    path = os.path.abspath(path)
++    temporary = "%s.tmp-%s-%s" % (path, os.getpid(), uuid.uuid4().hex)
++    with open(temporary, 'w', encoding='utf-8') as output:
++        output.write(text)
++        output.flush()
++        os.fsync(output.fileno())
++
++    last_error = None
++    for attempt in range(20):
++        try:
++            os.replace(temporary, path)
++            return path
++        except OSError as error:
++            last_error = error
++            time.sleep(min(1.0, 0.05 * (attempt + 1)))
++
++    recovery = "%s.recovery-%s-%s" % (
++        path, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:8]
++    )
++    os.replace(temporary, recovery)
++    print("WARNING: text destination stayed locked; wrote %s (%s)" % (
++        recovery, last_error), flush=True)
++    return recovery
++
++
++def _atomic_save_figure(figure, path):
++    path = os.path.abspath(path)
++    root, extension = os.path.splitext(path)
++    temporary = "%s.tmp-%s-%s%s" % (
++        root, os.getpid(), uuid.uuid4().hex, extension or '.png'
++    )
++    figure.savefig(temporary)
++    last_error = None
++    for attempt in range(20):
++        try:
++            os.replace(temporary, path)
++            return path
++        except OSError as error:
++            last_error = error
++            time.sleep(min(1.0, 0.05 * (attempt + 1)))
++
++    recovery = "%s.recovery-%s-%s%s" % (
++        root, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:8],
++        extension or '.png'
++    )
++    os.replace(temporary, recovery)
++    print("WARNING: plot destination stayed locked; wrote %s (%s)" % (
++        recovery, last_error), flush=True)
++    return recovery
++
++
++def _capture_runtime_state(parking_agent, scene_chooser, dlp_case_chooser,
++                           episode, environment_steps, cumulative_successes,
++                           warm_resume, resume_schedule_steps,
++                           model_checkpoint=None):
++    state = {
++        'version': 1,
++        'episode': int(episode),
++        'environment_steps': int(environment_steps),
++        'cumulative_successes': int(cumulative_successes),
++        'warm_resume': bool(warm_resume),
++        'resume_schedule_steps': int(resume_schedule_steps),
++        'model_checkpoint': model_checkpoint,
++        'replay_memory_state': parking_agent.memory.state_dict(),
++        'scene_chooser': scene_chooser.state_dict(),
++        'dlp_case_chooser': dlp_case_chooser.state_dict(),
++        'numpy_random_state': np.random.get_state(),
++        'python_random_state': random.getstate(),
++        'torch_random_state': torch.get_rng_state(),
++    }
++    if torch.cuda.is_available():
++        state['torch_cuda_random_state_all'] = torch.cuda.get_rng_state_all()
++    return state
++
++
++def _restore_runtime_state(state, parking_agent, scene_chooser, dlp_case_chooser):
++    if 'replay_memory_state' in state:
++        parking_agent.memory.load_state_dict(state['replay_memory_state'])
++    else:
++        # Backward compatibility with the first uncompressed runtime checkpoint.
++        parking_agent.agent.memory = state['replay_memory']
++    scene_chooser.load_state_dict(state.get('scene_chooser', {}))
++    dlp_case_chooser.load_state_dict(state.get('dlp_case_chooser', {}))
++    np.random.set_state(state['numpy_random_state'])
++    random.setstate(state['python_random_state'])
++    torch.set_rng_state(state['torch_random_state'])
++    if torch.cuda.is_available() and 'torch_cuda_random_state_all' in state:
++        torch.cuda.set_rng_state_all(state['torch_cuda_random_state_all'])
++
++
+ class SceneChoose():
+     def __init__(self) -> None:
+-        self.scene_types = {0:'Normal', 
+-                            1:'Complex',
+-                            2:'Extrem',
+-                            3:'dlp',
+-                            }
+-        self.target_success_rate = np.array([0.95, 0.95, 0.9, 0.99])
++        include_dlp = os.environ.get("HOPE_INCLUDE_DLP", "1").strip().lower() \
++            not in ("0", "false", "no")
++        scene_names = ['Normal', 'Complex', 'Extrem']
++        target_rates = [0.95, 0.95, 0.90]
++        if include_dlp:
++            scene_names.append('dlp')
++            target_rates.append(0.99)
++        self.scene_types = dict(enumerate(scene_names))
++        self.target_success_rate = np.array(target_rates)
+         self.success_record = {}
+         for scene_name in self.scene_types:
+             self.success_record[scene_name] = []
+@@ -49,6 +148,21 @@ class SceneChoose():
+     def update_success_record(self, success:int):
+         self.success_record[self.scene_record[-1]].append(success)
+ 
++    def state_dict(self):
++        return {
++            'scene_record': list(self.scene_record),
++            'success_record': {
++                int(key): list(value) for key, value in self.success_record.items()
++            },
++        }
++
++    def load_state_dict(self, state):
++        self.scene_record = list(state.get('scene_record', []))
++        saved_success = state.get('success_record', {})
++        for type_id in self.scene_types:
++            values = saved_success.get(type_id, saved_success.get(str(type_id), []))
++            self.success_record[type_id] = list(values)
++
+     def _choose_case_uniform(self,):
+         case_count = np.zeros(len(self.scene_types))
+         for i in range(min(len(self.scene_record), self.history_horizon)):
+@@ -96,6 +210,20 @@ class DlpCaseChoose():
+         self.case_success_rate[str(case_id)].append(success)
+         self.case_record.append(case_id)
+ 
++    def state_dict(self):
++        return {
++            'case_record': list(self.case_record),
++            'case_success_rate': {
++                key: list(value) for key, value in self.case_success_rate.items()
++            },
++        }
++
++    def load_state_dict(self, state):
++        self.case_record = list(state.get('case_record', []))
++        saved_success = state.get('case_success_rate', {})
++        for case_id in self.case_success_rate:
++            self.case_success_rate[case_id] = list(saved_success.get(case_id, []))
++
+ 
+ if __name__=="__main__":
+ 
+@@ -103,6 +231,14 @@ if __name__=="__main__":
+     parser.add_argument('--agent_ckpt', type=str, default=None) # './model/ckpt/SAC.pt'
+     parser.add_argument('--img_ckpt', type=str, default='./model/ckpt/autoencoder.pt')
+     parser.add_argument('--train_episode', type=int, default=100000)
++    parser.add_argument('--episode_offset', type=int, default=0)
++    parser.add_argument('--environment_step_offset', type=int, default=0)
++    parser.add_argument('--prior_successes', type=int, default=0)
++    parser.add_argument('--training_state_ckpt', type=str, default=None)
++    parser.add_argument('--resume_critic_only_steps', type=int, default=5000)
++    parser.add_argument('--resume_actor_ramp_steps', type=int, default=20000)
++    parser.add_argument('--resume_actor_start_lr_scale', type=float, default=0.05)
++    parser.add_argument('--runtime_checkpoint_interval', type=int, default=2000)
+     parser.add_argument('--eval_episode', type=int, default=2000)
+     parser.add_argument('--verbose', type=bool, default=True)
+     parser.add_argument('--visualize', type=bool, default=True)
+@@ -111,10 +247,11 @@ if __name__=="__main__":
+     verbose = args.verbose
+ 
+ 
+-    if args.visualize:
++    headless = os.environ.get('SDL_VIDEODRIVER', '').strip().lower() == 'dummy'
++    if args.visualize and not headless:
+         raw_env = CarParking(fps=100, verbose=verbose,)
+     else:
+-        raw_env = CarParking(fps=100, verbose=verbose, render_mode='rgb_array')
++        raw_env = CarParking(fps=0, verbose=verbose, render_mode='rgb_array')
+     env = CarParkingWrapper(raw_env)
+     scene_chooser = SceneChoose()
+     dlp_case_chooser = DlpCaseChoose()
+@@ -123,7 +260,8 @@ if __name__=="__main__":
+     relative_path = '.'
+     current_time = time.localtime()
+     timestamp = time.strftime("%Y%m%d_%H%M%S", current_time)
+-    save_path = relative_path+'/log/exp/sac_%s/' % timestamp
++    run_name = os.environ.get('HOPE_RUN_NAME', 'sac_%s' % timestamp)
++    save_path = relative_path+'/log/exp/%s/' % run_name
+     if not os.path.exists(save_path):
+         os.makedirs(save_path)
+     writer = SummaryWriter(save_path)
+@@ -151,6 +289,14 @@ if __name__=="__main__":
+         "critic_layers": critic_params,
+     }
+     print('observation_space:',env.observation_space)
++    print('vehicle profile:', VEHICLE_PROFILE)
++    print('vehicle spec: length=%.7f width=%.7f wheelbase=%.7f max_steer=%.7f' % (
++        LENGTH, WIDTH, WHEEL_BASE, VALID_STEER[-1]))
++    print('BEV crop: %.2f m x %.2f m | raw %sx%s | policy 64x64 | %.4f m/cell' % (
++        BEV_SIZE_METERS, BEV_SIZE_METERS, OBS_W, OBS_H, BEV_SIZE_METERS/64.0))
++    print('runtime acceleration: direct_ego_render=%s closed_form_kinematics=%s' % (
++        raw_env.fast_ego_render, raw_env.fast_kinematics))
++    print('training scene types:', list(scene_chooser.scene_types.values()))
+ 
+     rl_agent = SAC(configs)
+     checkpoint_path = args.agent_ckpt
+@@ -158,23 +304,94 @@ if __name__=="__main__":
+         rl_agent.load(checkpoint_path, params_only=True)
+         print('load pre-trained model!')
+     img_encoder_checkpoint =  args.img_ckpt if USE_IMG else None
+-    if img_encoder_checkpoint is not None and os.path.exists(img_encoder_checkpoint):
++    if checkpoint_path is None and img_encoder_checkpoint is not None and os.path.exists(img_encoder_checkpoint):
+         rl_agent.load_img_encoder(img_encoder_checkpoint, require_grad=UPDATE_IMG_ENCODE)
+ 
+     step_ratio = env.vehicle.kinetic_model.step_len*env.vehicle.kinetic_model.n_step*VALID_SPEED[1]
+     rs_planner = RsPlanner(step_ratio)
+     parking_agent = ParkingAgent(rl_agent, rs_planner)
+ 
++    runtime_state = None
++    if args.training_state_ckpt is not None:
++        runtime_state = torch.load(args.training_state_ckpt, map_location='cpu')
++        expected_model = runtime_state.get('model_checkpoint')
++        if (expected_model is not None and
++                os.path.basename(checkpoint_path or '') != expected_model):
++            raise ValueError(
++                'runtime checkpoint requires model %s, received %s' % (
++                    expected_model, os.path.basename(checkpoint_path or '')
++                )
++            )
++        _restore_runtime_state(
++            runtime_state, parking_agent, scene_chooser, dlp_case_chooser
++        )
++        print('restored exact runtime state: replay=%s episode=%s step=%s' % (
++            len(parking_agent.memory), runtime_state['episode'],
++            runtime_state['environment_steps']), flush=True)
++
++    warm_resume = bool(runtime_state.get('warm_resume', False)) \
++        if runtime_state is not None else checkpoint_path is not None
++    if warm_resume and runtime_state is None:
++        # Adam moments were learned with a replay buffer that no longer exists.
++        # Retaining them caused the post-crash policy collapse observed at 8k.
++        parking_agent.reset_optimizer_states(actor=True, critic=True, alpha=True)
++        print('warm resume enabled: reset optimizer moments; critic-only=%s steps; '
++              'actor-ramp=%s steps' % (
++                  args.resume_critic_only_steps, args.resume_actor_ramp_steps
++              ), flush=True)
++
++    episode_offset = int(runtime_state['episode']) if runtime_state is not None \
++        else args.episode_offset
++    environment_step_offset = int(runtime_state['environment_steps']) \
++        if runtime_state is not None else args.environment_step_offset
++    restored_successes = int(runtime_state['cumulative_successes']) \
++        if runtime_state is not None else args.prior_successes
+ 
+     reward_list = []
+-    reward_per_state_list = []
+-    reward_info_list = []
+-    case_id_list = []
+-    succ_record = []
+-    total_step_num = 0
+-    best_success_rate = [0, 0, 0, 0]
+-
+-    for i in range(args.train_episode):
++    reward_per_state_list = deque(maxlen=1000)
++    succ_record = deque(maxlen=100)
++    cumulative_successes = restored_successes
++    session_step_num = 0
++    resume_schedule_step_num = int(runtime_state.get('resume_schedule_steps', 0)) \
++        if runtime_state is not None else 0
++    total_step_num = environment_step_offset
++    best_success_rate = [0.0] * len(scene_chooser.scene_types)
++    best_log_path = save_path+'best.txt'
++    if checkpoint_path is not None and os.path.exists(best_log_path):
++        try:
++            best_text = open(best_log_path, 'r', encoding='utf-8').read()
++            saved_rates = [float(value) for value in
++                           best_text.split('success rate:', 1)[1].split()]
++            if len(saved_rates) == len(best_success_rate):
++                best_success_rate = list(np.minimum(
++                    np.asarray(saved_rates), scene_chooser.target_success_rate))
++                print('resume best success thresholds:', best_success_rate)
++        except (OSError, ValueError, IndexError) as error:
++            print('WARNING: could not restore best success thresholds: %s' % error,
++                  flush=True)
++    training_started_at = time.time()
++
++    def resume_control():
++        if not warm_resume:
++            return 'sac_policy_learning', True, 1.0
++        if len(parking_agent.memory) < parking_agent.configs.memory_size:
++            return 'replay_refill', False, 0.0
++        steps_after_refill = max(
++            0, resume_schedule_step_num - parking_agent.configs.memory_size
++        )
++        if steps_after_refill < args.resume_critic_only_steps:
++            return 'critic_stabilization', False, 0.0
++        ramp_step = steps_after_refill - args.resume_critic_only_steps
++        if ramp_step < args.resume_actor_ramp_steps:
++            progress = ramp_step / max(1, args.resume_actor_ramp_steps)
++            start_scale = float(np.clip(
++                args.resume_actor_start_lr_scale, 0.0, 1.0
++            ))
++            scale = start_scale + (1.0 - start_scale) * progress
++            return 'actor_lr_ramp', True, scale
++        return 'sac_policy_learning', True, 1.0
++
++    for i in range(episode_offset, args.train_episode):
+         scene_chosen = scene_chooser.choose_case()
+         if scene_chosen == 'dlp':
+             case_id = dlp_case_chooser.choose_case()
+@@ -182,30 +399,34 @@ if __name__=="__main__":
+             case_id = None
+         obs = env.reset(case_id, None, scene_chosen)
+         parking_agent.reset()
+-        case_id_list.append(env.map.case_id)
+         done = False
+         total_reward = 0
+         step_num = 0
+-        reward_info = []
+         xy = []
+         while not done:
+             step_num += 1
++            session_step_num += 1
++            if warm_resume:
++                resume_schedule_step_num += 1
+             total_step_num += 1
+-            if total_step_num <= parking_agent.configs.memory_size and not parking_agent.executing_rs:
++            if checkpoint_path is None and session_step_num <= parking_agent.configs.memory_size and not parking_agent.executing_rs:
+                 action = env.action_space.sample()
+                 log_prob = parking_agent.get_log_prob(obs, action)
+             else:
+                 action, log_prob = parking_agent.get_action(obs)
+ 
+             next_obs, reward, done, info = env.step(action)
+-            reward_info.append(list(info['reward_info'].values()))
+             total_reward += reward
+             reward_per_state_list.append(reward)
+             parking_agent.push_memory((obs, action, reward, done, log_prob, next_obs))
+             obs = next_obs
+-            if total_step_num > parking_agent.configs.memory_size and total_step_num%10==0:
+-                actor_loss, critic_loss = parking_agent.update()
+-                if total_step_num%200==0:
++            if len(parking_agent.memory) >= parking_agent.configs.memory_size and session_step_num%10==0:
++                training_phase, update_actor, actor_lr_scale = resume_control()
++                actor_loss, critic_loss = parking_agent.update(
++                    update_actor=update_actor,
++                    actor_lr_scale=actor_lr_scale,
++                )
++                if session_step_num%200==0:
+                     writer.add_scalar("actor_loss", actor_loss, i)
+                     writer.add_scalar("critic_loss", critic_loss, i)
+             
+@@ -215,6 +436,7 @@ if __name__=="__main__":
+             if done:
+                 if info['status']==Status.ARRIVED:
+                     succ_record.append(1)
++                    cumulative_successes += 1
+                     scene_chooser.update_success_record(1)
+                     if scene_chosen == 'dlp':
+                         dlp_case_chooser.update_success_record(1, case_id)
+@@ -226,69 +448,158 @@ if __name__=="__main__":
+ 
+             
+         writer.add_scalar("total_reward", total_reward, i)
+-        writer.add_scalar("avg_reward", np.mean(reward_per_state_list[-1000:]), i)
++        writer.add_scalar("avg_reward", np.mean(reward_per_state_list), i)
+         writer.add_scalar("action_std0", parking_agent.log_std.detach().cpu().numpy().reshape(-1)[0],i)
+         writer.add_scalar("action_std1", parking_agent.log_std.detach().cpu().numpy().reshape(-1)[1],i)
+         writer.add_scalar("alpha", parking_agent.alpha.detach().cpu().numpy().reshape(-1)[0],i)
+         for type_id in scene_chooser.scene_types:
++            family_history = scene_chooser.success_record[type_id][-100:]
+             writer.add_scalar("success_rate_%s"%scene_chooser.scene_types[type_id],
+-                np.mean(scene_chooser.success_record[type_id][-100:]), i)
++                np.mean(family_history) if family_history else 0.0, i)
+         writer.add_scalar("step_num", step_num, i)
+         reward_list.append(total_reward)
+-        reward_info = np.sum(np.array(reward_info), axis=0)
+-        reward_info = np.round(reward_info,2)
+-        reward_info_list.append(list(reward_info))
+-
+         if verbose and i%10==0 and i>0:
+-            print('success rate:',np.sum(succ_record),'/',len(succ_record))
+-            print(parking_agent.log_std.detach().cpu().numpy().reshape(-1), parking_agent.alpha.detach().cpu().numpy().reshape(-1))
+-            print("episode:%s  average reward:%s"%(i,np.mean(reward_list[-50:])))
+-            print(np.mean(parking_agent.actor_loss_list[-100:]),np.mean(parking_agent.critic_loss_list[-100:]))
+-            print('time_cost ,rs_dist_reward ,dist_reward ,angle_reward ,box_union_reward')
+-            for j in range(10):
+-                print(case_id_list[-(10-j)],reward_list[-(10-j)],reward_info_list[-(10-j)])
+-            print("")
++            elapsed = max(1.0e-9, time.time() - training_started_at)
++            episodes_done = i + 1
++            session_episodes_done = i - episode_offset + 1
++            episode_rate = session_episodes_done / elapsed
++            remaining_seconds = (args.train_episode - episodes_done) / max(1.0e-9, episode_rate)
++            recent_success = float(np.mean(succ_record))
++            family_success = {
++                scene_chooser.scene_types[type_id]: float(np.mean(
++                    scene_chooser.success_record[type_id][-100:]
++                )) if scene_chooser.success_record[type_id] else 0.0
++                for type_id in scene_chooser.scene_types
++            }
++            actor_loss_recent = float(np.mean(parking_agent.actor_loss_list[-100:])) \
++                if parking_agent.actor_loss_list else None
++            critic_loss_recent = float(np.mean(parking_agent.critic_loss_list[-100:])) \
++                if parking_agent.critic_loss_list else None
++            training_phase, update_actor, actor_lr_scale = resume_control()
++            status_payload = {
++                'run_name': run_name,
++                'vehicle_profile': VEHICLE_PROFILE,
++                'bev_size_m': BEV_SIZE_METERS,
++                'bev_raw_size_px': OBS_W,
++                'bev_resolution_m_per_cell': BEV_SIZE_METERS/64.0,
++                'fast_ego_render': raw_env.fast_ego_render,
++                'fast_kinematics': raw_env.fast_kinematics,
++                'episode': episodes_done,
++                'target_episodes': args.train_episode,
++                'environment_steps': total_step_num,
++                'recent_100_success': recent_success,
++                'family_recent_100_success': family_success,
++                'average_reward_recent_50': float(np.mean(reward_list[-50:])),
++                'actor_loss_recent_100': actor_loss_recent,
++                'critic_loss_recent_100': critic_loss_recent,
++                'alpha': float(parking_agent.alpha.detach().cpu().item()),
++                'replay_size': len(parking_agent.memory),
++                'warmup_complete': len(parking_agent.memory) >= parking_agent.configs.memory_size,
++                'training_phase': training_phase,
++                'actor_updates_enabled': update_actor,
++                'actor_lr_scale': actor_lr_scale,
++                'steps_per_second': session_step_num / elapsed,
++                'episodes_per_second': episode_rate,
++                'eta_seconds': remaining_seconds,
++                'latest_family': scene_chosen,
++                'latest_success': bool(succ_record[-1]),
++                'latest_status': info['status'].name,
++                'latest_episode_steps': step_num,
++                'latest_reward': float(total_reward),
++            }
++            _atomic_write_text(
++                save_path+'status.json',
++                json.dumps(status_payload, indent=2)
++            )
++
++            loss_text = 'warmup' if actor_loss_recent is None else \
++                'actor %.5f | critic %.5f' % (actor_loss_recent, critic_loss_recent)
++            print('='*72, flush=True)
++            print('HOPE ORIGINAL PYGAME + TESLA | episode %s/%s | step %s' % (
++                episodes_done, args.train_episode, total_step_num), flush=True)
++            print('success recent 100: %.1f%% | cumulative: %.1f%%' % (
++                100.0*recent_success,
++                100.0*cumulative_successes/episodes_done), flush=True)
++            print('families: %s' % ' | '.join(
++                '%s %.1f%%' % (name, 100.0*rate)
++                for name, rate in family_success.items()), flush=True)
++            print('loss: %s | alpha %.6f | replay %s/%s' % (
++                loss_text, status_payload['alpha'], len(parking_agent.memory),
++                parking_agent.configs.memory_size), flush=True)
++            print('resume phase: %s | actor updates: %s | actor LR: %.1f%%' % (
++                training_phase, 'ON' if update_actor else 'OFF',
++                100.0*actor_lr_scale), flush=True)
++            print('speed: %.1f step/s | ETA %.2f h | latest: %s %s (%s steps)' % (
++                status_payload['steps_per_second'], remaining_seconds/3600.0,
++                scene_chosen, 'SUCCESS' if succ_record[-1] else info['status'].name,
++                step_num), flush=True)
+ 
+         # save best model
+-        for type_id in scene_chooser.scene_types:
+-            success_rate_normal = np.mean(scene_chooser.success_record[0][-100:])
+-            success_rate_complex = np.mean(scene_chooser.success_record[1][-100:])
+-            success_rate_extreme = np.mean(scene_chooser.success_record[2][-100:])
+-            success_rate_dlp = np.mean(scene_chooser.success_record[3][-100:])
+-        if success_rate_normal >= best_success_rate[0] and success_rate_complex >= best_success_rate[1] and\
+-            success_rate_extreme >= best_success_rate[2] and success_rate_dlp >= best_success_rate[3] and i>100:
+-            raw_best_success_rate = np.array([success_rate_normal, success_rate_complex, success_rate_extreme, success_rate_dlp])
++        raw_best_success_rate = np.array([
++            np.mean(scene_chooser.success_record[type_id][-100:])
++            if scene_chooser.success_record[type_id] else 0.0
++            for type_id in scene_chooser.scene_types
++        ])
++        best_window_ready = all(
++            len(scene_chooser.success_record[type_id]) >= 100
++            for type_id in scene_chooser.scene_types
++        )
++        if (best_window_ready and
++                np.all(raw_best_success_rate >= np.asarray(best_success_rate))):
+             best_success_rate = list(np.minimum(raw_best_success_rate, scene_chooser.target_success_rate))
+             parking_agent.save("%s/SAC_best.pt" % (save_path),params_only=True)
+-            f_best_log = open(save_path+'best.txt', 'w')
+-            f_best_log.write('epoch: %s, success rate: %s %s %s %s'%(i+1, raw_best_success_rate[0],
+-                                raw_best_success_rate[1], raw_best_success_rate[2], raw_best_success_rate[3]))
+-            f_best_log.close()
++            _atomic_write_text(best_log_path, 'epoch: %s, success rate: %s' % (
++                i+1, ' '.join(map(str, raw_best_success_rate.tolist()))))
+ 
+-        if (i+1) % 2000 == 0:
+-            parking_agent.save("%s/SAC_%s.pt" % (save_path, i),params_only=True)
++        checkpoint_interval = max(1, args.runtime_checkpoint_interval)
++        if (i+1) % checkpoint_interval == 0:
++            model_checkpoint_name = "SAC_%s.pt" % i
++            parking_agent.save(
++                "%s/%s" % (save_path, model_checkpoint_name), params_only=True
++            )
++            runtime_checkpoint = _capture_runtime_state(
++                parking_agent, scene_chooser, dlp_case_chooser,
++                episode=i+1,
++                environment_steps=total_step_num,
++                cumulative_successes=cumulative_successes,
++                warm_resume=warm_resume,
++                resume_schedule_steps=resume_schedule_step_num,
++                model_checkpoint=model_checkpoint_name,
++            )
++            runtime_saved_path = _atomic_torch_save(
++                runtime_checkpoint,
++                "%s/runtime_latest.pt" % save_path,
++            )
++            print('Save exact runtime state to %s' % runtime_saved_path, flush=True)
+         
+ 
+-        if verbose and i%20==0:
+-            episodes = [j for j in range(len(reward_list))]
+-            mean_reward = [np.mean(reward_list[max(0,j-50):j+1]) for j in range(len(reward_list))]
+-            plt.plot(episodes,reward_list)
++        reward_plot_interval = int(os.environ.get('HOPE_REWARD_PLOT_INTERVAL', '1000'))
++        if verbose and reward_plot_interval > 0 and (i+1)%reward_plot_interval==0:
++            reward_array = np.asarray(reward_list, dtype=np.float64)
++            episodes = np.arange(len(reward_array))
++            starts = np.maximum(0, episodes-50)
++            cumulative = np.concatenate(([0.0], np.cumsum(reward_array)))
++            mean_reward = (cumulative[episodes+1]-cumulative[starts])/(episodes-starts+1)
++            plt.plot(episodes,reward_array)
+             plt.plot(episodes,mean_reward)
+             plt.xlabel('episodes')
+             plt.ylabel('reward')
+             f = plt.gcf()
+-            f.savefig('%s/reward.png'%save_path)
+-            f.clear()
++            try:
++                _atomic_save_figure(f, '%s/reward.png'%save_path)
++            finally:
++                f.clear()
+ 
+     eval_episode = args.eval_episode
+     choose_action = False
+     with torch.no_grad():
+         # eval on dlp
+-        env.set_level('dlp')
+-        log_path = save_path+'/dlp'
+-        if not os.path.exists(log_path):
+-            os.makedirs(log_path)
+-        eval(env, parking_agent, episode=eval_episode, log_path=log_path, post_proc_action=choose_action)
++        if 'dlp' in scene_chooser.scene_types.values():
++            env.set_level('dlp')
++            log_path = save_path+'/dlp'
++            if not os.path.exists(log_path):
++                os.makedirs(log_path)
++            eval(env, parking_agent, episode=eval_episode, log_path=log_path, post_proc_action=choose_action)
+         
+         # eval on extreme
+         env.set_level('Extrem')
+@@ -311,4 +622,4 @@ if __name__=="__main__":
+             os.makedirs(log_path)
+         eval(env, parking_agent, episode=eval_episode, log_path=log_path, post_proc_action=choose_action)
+ 
+-    env.close()
+\ No newline at end of file
++    env.close()

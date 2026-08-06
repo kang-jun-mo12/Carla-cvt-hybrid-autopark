@@ -1,0 +1,440 @@
+{
+  "scenario_id": "town05-gt_extreme-lot1_front_01-00000006",
+  "seed": 20260731,
+  "sample_index": 6,
+  "stage": 4,
+  "stage_name": "gt_extreme",
+  "selection_mode": "hard",
+  "metadata": {
+    "curriculum_stage": 4,
+    "curriculum_name": "gt_extreme",
+    "source": "cvt_full_map_gt",
+    "carla_map": "Carla/Maps/Town05",
+    "gt_map_path": "C:\\CARLA_DATA\\collected_data_4cam_L\\20260719_015619_940237\\slot_map\\parking_slots.json",
+    "gt_map_sha256": "77c3186ec23f52dce7a868e835bb349913f72b55526bdbd70f6ed3b06fb6fc50",
+    "gt_slot_count": 60,
+    "target_slot_id": "lot1_front_01",
+    "target_row": "lot1_front",
+    "target_world_pose": [
+      -6.808666706085205,
+      -41.2611083984375,
+      -0.22938031691979294
+    ],
+    "ego_start_world_pose": [
+      -0.6076377175007489,
+      -44.812019371798904,
+      -102.94193461520308
+    ],
+    "slot_length_m": 5.0,
+    "slot_width_m": 2.55,
+    "parked_fraction": 0.6474112109912016,
+    "parked_vehicle_count": 39,
+    "parked_vehicles": [
+      {
+        "slot_id": "lot0_back_00",
+        "blueprint": "vehicle.audi.tt",
+        "x": 3.866516921891705,
+        "y": -44.01385997579548,
+        "yaw_deg": -176.36370159753943,
+        "length_m": 4.181210041,
+        "width_m": 1.9941171408
+      },
+      {
+        "slot_id": "lot0_front_03",
+        "blueprint": "vehicle.tesla.model3",
+        "x": 9.83482898517963,
+        "y": -35.62732807153079,
+        "yaw_deg": 177.84089965443394,
+        "length_m": 4.7917795181,
+        "width_m": 2.1634500027
+      },
+      {
+        "slot_id": "lot2_front_03",
+        "blueprint": "vehicle.citroen.c3",
+        "x": -22.7358167876421,
+        "y": -35.465188341155574,
+        "yaw_deg": -177.89007636960912,
+        "length_m": 3.9876849651,
+        "width_m": 1.8508483171
+      },
+      {
+        "slot_id": "lot1_front_04",
+        "blueprint": "vehicle.nissan.micra",
+        "x": -6.66371394654966,
+        "y": -32.85396733328185,
+        "yaw_deg": -178.56179664300493,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot0_back_01",
+        "blueprint": "vehicle.toyota.prius",
+        "x": 3.9984892376192986,
+        "y": -41.32125402928551,
+        "yaw_deg": -175.57895515775806,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot1_back_04",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -13.052584484892241,
+        "y": -32.58853593447661,
+        "yaw_deg": -1.3483218951196558,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot2_back_01",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -29.344236910923343,
+        "y": -41.19569554400117,
+        "yaw_deg": -179.11610338950004,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot2_front_06",
+        "blueprint": "vehicle.audi.tt",
+        "x": -22.774005630110562,
+        "y": -27.000630142951152,
+        "yaw_deg": -176.6237154495944,
+        "length_m": 4.181210041,
+        "width_m": 1.9941171408
+      },
+      {
+        "slot_id": "lot1_front_03",
+        "blueprint": "vehicle.audi.tt",
+        "x": -6.9188485198297975,
+        "y": -35.518600346557236,
+        "yaw_deg": 179.07963629584913,
+        "length_m": 4.181210041,
+        "width_m": 1.9941171408
+      },
+      {
+        "slot_id": "lot2_back_08",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -29.304158716395726,
+        "y": -21.563746219265166,
+        "yaw_deg": -178.81084064125983,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot0_back_02",
+        "blueprint": "vehicle.nissan.micra",
+        "x": 3.8299018166228493,
+        "y": -38.450887259746985,
+        "yaw_deg": -177.65011494154442,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot1_front_06",
+        "blueprint": "vehicle.toyota.prius",
+        "x": -6.82615714178602,
+        "y": -26.999804589897458,
+        "yaw_deg": -179.65850427116905,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot0_front_04",
+        "blueprint": "vehicle.audi.tt",
+        "x": 9.834431159167373,
+        "y": -32.88592005538134,
+        "yaw_deg": -1.8885822890111268,
+        "length_m": 4.181210041,
+        "width_m": 1.9941171408
+      },
+      {
+        "slot_id": "lot1_front_05",
+        "blueprint": "vehicle.toyota.prius",
+        "x": -6.7275758436549085,
+        "y": -29.994765064359406,
+        "yaw_deg": -3.60977468620073,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot1_back_01",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -12.906871266566085,
+        "y": -41.17635978484461,
+        "yaw_deg": 3.283461847336708,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot1_front_00",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -6.697796900170432,
+        "y": -44.05105316073063,
+        "yaw_deg": 2.4366714596257664,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot1_back_08",
+        "blueprint": "vehicle.toyota.prius",
+        "x": -13.286091166416563,
+        "y": -21.401172565721154,
+        "yaw_deg": 1.0138067452175994,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot2_back_09",
+        "blueprint": "vehicle.nissan.micra",
+        "x": -29.316432019253206,
+        "y": -18.7608074598559,
+        "yaw_deg": -3.306835901916916,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot0_front_07",
+        "blueprint": "vehicle.tesla.model3",
+        "x": 9.961658346485219,
+        "y": -24.480030898459532,
+        "yaw_deg": 178.61192597071903,
+        "length_m": 4.7917795181,
+        "width_m": 2.1634500027
+      },
+      {
+        "slot_id": "lot2_back_00",
+        "blueprint": "vehicle.toyota.prius",
+        "x": -29.118713723675235,
+        "y": -44.125635177097095,
+        "yaw_deg": -0.8331896005847138,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot0_back_08",
+        "blueprint": "vehicle.tesla.model3",
+        "x": 3.8208703847344037,
+        "y": -21.61184773956928,
+        "yaw_deg": 0.6998241644714173,
+        "length_m": 4.7917795181,
+        "width_m": 2.1634500027
+      },
+      {
+        "slot_id": "lot2_front_08",
+        "blueprint": "vehicle.audi.tt",
+        "x": -22.76875884101864,
+        "y": -21.514023985766926,
+        "yaw_deg": -3.0965755167336044,
+        "length_m": 4.181210041,
+        "width_m": 1.9941171408
+      },
+      {
+        "slot_id": "lot2_front_09",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -22.99829338423075,
+        "y": -18.582215510104874,
+        "yaw_deg": 0.20766876751336727,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot1_back_07",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -13.2378962158155,
+        "y": -24.279269183451383,
+        "yaw_deg": 3.1693139646589907,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot1_back_02",
+        "blueprint": "vehicle.citroen.c3",
+        "x": -12.983042732162552,
+        "y": -38.27869171755372,
+        "yaw_deg": 177.3903966417404,
+        "length_m": 3.9876849651,
+        "width_m": 1.8508483171
+      },
+      {
+        "slot_id": "lot2_back_02",
+        "blueprint": "vehicle.nissan.micra",
+        "x": -29.158624997662905,
+        "y": -38.39967334591951,
+        "yaw_deg": -177.9314771944524,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot2_front_07",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -22.902036678828722,
+        "y": -24.2174807919469,
+        "yaw_deg": -1.8485325075591081,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot2_back_07",
+        "blueprint": "vehicle.nissan.micra",
+        "x": -29.1905500822981,
+        "y": -24.370801751671245,
+        "yaw_deg": -179.64059424019578,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot2_back_06",
+        "blueprint": "vehicle.nissan.micra",
+        "x": -29.23592439316189,
+        "y": -27.036111425477348,
+        "yaw_deg": 176.49555715072432,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot0_front_09",
+        "blueprint": "vehicle.tesla.model3",
+        "x": 10.091281763911512,
+        "y": -18.807038542102113,
+        "yaw_deg": -2.631212702106909,
+        "length_m": 4.7917795181,
+        "width_m": 2.1634500027
+      },
+      {
+        "slot_id": "lot0_front_08",
+        "blueprint": "vehicle.citroen.c3",
+        "x": 9.749086373819981,
+        "y": -21.53184863845405,
+        "yaw_deg": 179.3289013488356,
+        "length_m": 3.9876849651,
+        "width_m": 1.8508483171
+      },
+      {
+        "slot_id": "lot1_back_09",
+        "blueprint": "vehicle.toyota.prius",
+        "x": -13.035500576086873,
+        "y": -18.59126750368379,
+        "yaw_deg": 177.5768864007459,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot1_back_00",
+        "blueprint": "vehicle.audi.tt",
+        "x": -13.002598682182537,
+        "y": -44.04615737300412,
+        "yaw_deg": -0.05497715046260951,
+        "length_m": 4.181210041,
+        "width_m": 1.9941171408
+      },
+      {
+        "slot_id": "lot2_front_00",
+        "blueprint": "vehicle.toyota.prius",
+        "x": -22.92513387487726,
+        "y": -44.047624983721406,
+        "yaw_deg": -178.414052705636,
+        "length_m": 4.513522625,
+        "width_m": 2.0068144798
+      },
+      {
+        "slot_id": "lot1_front_08",
+        "blueprint": "vehicle.nissan.micra",
+        "x": -6.805510500372482,
+        "y": -21.40929336916296,
+        "yaw_deg": -177.63983183830018,
+        "length_m": 3.6333758831,
+        "width_m": 1.8451137543
+      },
+      {
+        "slot_id": "lot0_back_04",
+        "blueprint": "vehicle.tesla.model3",
+        "x": 3.669116784226577,
+        "y": -32.725233563209976,
+        "yaw_deg": -0.09134729401520998,
+        "length_m": 4.7917795181,
+        "width_m": 2.1634500027
+      },
+      {
+        "slot_id": "lot0_back_05",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": 3.718639515491546,
+        "y": -29.90953770505111,
+        "yaw_deg": 179.73317371247168,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      },
+      {
+        "slot_id": "lot0_front_06",
+        "blueprint": "vehicle.tesla.model3",
+        "x": 9.926962710314259,
+        "y": -27.196692996395843,
+        "yaw_deg": -177.47313263153956,
+        "length_m": 4.7917795181,
+        "width_m": 2.1634500027
+      },
+      {
+        "slot_id": "lot1_front_07",
+        "blueprint": "vehicle.mini.cooper_s",
+        "x": -6.744924297540899,
+        "y": -24.30945227290076,
+        "yaw_deg": 176.85023788163383,
+        "length_m": 3.8058001995,
+        "width_m": 1.9702756405
+      }
+    ],
+    "pedestrian_count": 5,
+    "pedestrian_requested": 5,
+    "pedestrians": [
+      {
+        "x": -2.9358842187913656,
+        "y": -39.75790951175818,
+        "radius_m": 0.31915382432114614,
+        "stationary": true
+      },
+      {
+        "x": 7.969236937488484,
+        "y": -43.97050987819732,
+        "radius_m": 0.31915382432114614,
+        "stationary": true
+      },
+      {
+        "x": 2.1038210254652783,
+        "y": -46.90227462665889,
+        "radius_m": 0.31915382432114614,
+        "stationary": true
+      },
+      {
+        "x": 7.5718763450745445,
+        "y": -42.63338787620225,
+        "radius_m": 0.31915382432114614,
+        "stationary": true
+      },
+      {
+        "x": -3.4200351552889585,
+        "y": -44.44223873697357,
+        "radius_m": 0.31915382432114614,
+        "stationary": true
+      }
+    ],
+    "pedestrian_radius_m": 0.31915382432114614,
+    "start_clearance_m": 0.24457587619806032,
+    "goal_clearance_m": 0.09855734290115747,
+    "known_route_seeded": false
+  },
+  "start_rear_local": [
+    -1.415636969999997,
+    -2.999999999364622e-06,
+    0.0
+  ],
+  "goal_rear_local": [
+    -1.760377120024232,
+    -8.219715841178203,
+    1.7926722556384975
+  ],
+  "connector_success": false,
+  "connector_message": "no collision-free terminal connector",
+  "connector_score": Infinity,
+  "connector_clearance_m": -Infinity,
+  "connector_metadata": {},
+  "image": "C:\\Users\\kangj\\OneDrive\\바탕 화면\\CARLA\\carla-cvt-hybrid-autopark\\docs\\assets\\rl_ogm_stage4_extreme_example.png"
+}

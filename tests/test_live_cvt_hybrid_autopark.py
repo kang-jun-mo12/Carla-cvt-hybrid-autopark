@@ -54,6 +54,7 @@ from run_caa_grid_cvt_parking_inference import (  # noqa: E402
     _topdown_spawn_action,
     make_lidar_object_surface,
     merge_current_lidar_into_path_prediction,
+    prediction_in_current_ego,
     semantic_lidar_actor_id_sets,
     set_semantic_lidar_enabled,
     warp_bev_grid_to_path_origin,
@@ -102,7 +103,6 @@ class FixedInferenceConfigurationTests(unittest.TestCase):
                 "caa_grid_cvt_parking_v2l_resnet_polygiou_combined_full_stage3_20260719/best.pt"
             )
         )
-
 
 class WeatherControlTests(unittest.TestCase):
     def test_available_presets_are_ordered_and_current_weather_is_matched(self):
@@ -1313,6 +1313,95 @@ class OnlineRecoveryPlanningTests(unittest.TestCase):
 
         self.assertEqual(int(warped[9, 20]), 1)
         self.assertEqual(int(np.count_nonzero(warped)), 1)
+
+    def test_cached_prediction_reprojects_into_current_ego_display(self):
+        cfg = {
+            "bev_bounds": {
+                "x_min": -2.0,
+                "x_max": 2.0,
+                "y_min": -2.0,
+                "y_max": 2.0,
+            },
+            "bev_resolution": 0.1,
+        }
+        seg = np.zeros((2, 40, 40), dtype=np.uint8)
+        # In the source ego frame this cell is approximately (1.05, 0.05).
+        seg[0, 9, 20] = 1
+        prediction = {
+            "seg_mask": seg,
+            "raw_detections": [
+                {
+                    "class": "vehicle",
+                    "center_xy": [2.0, 0.0],
+                    "polygon_xy": [
+                        [1.5, -0.5],
+                        [2.5, -0.5],
+                        [2.5, 0.5],
+                        [1.5, 0.5],
+                    ],
+                    "yaw_deg": 0.0,
+                }
+            ],
+        }
+
+        displayed = prediction_in_current_ego(
+            prediction,
+            source_pose_world=(10.0, 5.0, 0.0),
+            current_transform=transform(x=11.0, y=5.0, yaw_deg=0.0),
+            cfg=cfg,
+        )
+
+        # Moving ego 1 m forward makes every cached object appear 1 m back.
+        self.assertEqual(int(displayed["seg_mask"][0, 19, 20]), 1)
+        self.assertEqual(int(np.count_nonzero(displayed["seg_mask"])), 1)
+        self.assertAlmostEqual(
+            displayed["raw_detections"][0]["center_xy"][0],
+            1.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            displayed["raw_detections"][0]["center_xy"][1],
+            0.0,
+            places=6,
+        )
+        # Reprojection is display-only and never mutates the policy snapshot.
+        self.assertEqual(prediction["raw_detections"][0]["center_xy"], [2.0, 0.0])
+        self.assertEqual(int(prediction["seg_mask"][0, 9, 20]), 1)
+
+    def test_cached_geometry_rotates_with_current_ego_heading(self):
+        prediction = {
+            "free_slots": [
+                {
+                    "id": "slot-1",
+                    "center_xy": [1.0, 0.0],
+                    "polygon_xy": [[1.0, 0.0]],
+                    "yaw_deg": 0.0,
+                }
+            ]
+        }
+
+        displayed = prediction_in_current_ego(
+            prediction,
+            source_pose_world=(0.0, 0.0, 0.0),
+            current_transform=transform(x=0.0, y=0.0, yaw_deg=90.0),
+            cfg={
+                "bev_bounds": {
+                    "x_min": -2.0,
+                    "x_max": 2.0,
+                    "y_min": -2.0,
+                    "y_max": 2.0,
+                }
+            },
+        )
+
+        center = displayed["free_slots"][0]["center_xy"]
+        self.assertAlmostEqual(center[0], 0.0, places=6)
+        self.assertAlmostEqual(center[1], -1.0, places=6)
+        self.assertAlmostEqual(
+            displayed["free_slots"][0]["yaw_deg"],
+            -90.0,
+            places=6,
+        )
 
     def test_fresh_lidar_merge_preserves_vehicle_category(self):
         cfg = {

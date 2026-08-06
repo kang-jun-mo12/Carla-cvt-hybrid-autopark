@@ -1445,6 +1445,7 @@ class HybridAStarPlanner:
         failure_messages = []
         candidate_attempts = []
         successful_candidates = []
+        last_approach_validation = {}
         original_plan_time_s = max(0.05, float(self.config.max_time_s))
         total_multiplier = max(
             1.0,
@@ -1498,6 +1499,9 @@ class HybridAStarPlanner:
                 )
             finally:
                 self.config.max_time_s = original_plan_time_s
+            last_approach_validation = dict(
+                getattr(approach_result, "validation", {}) or {}
+            )
             candidate_attempts.append(
                 {
                     "distance_m": float(candidate["distance_m"]),
@@ -1559,18 +1563,35 @@ class HybridAStarPlanner:
                 ),
                 "terminal_collision_profile": "strict",
                 "approach_planner_message": str(approach_result.message),
+                "approach_planner_algorithm": str(
+                    (
+                        getattr(approach_result, "validation", {})
+                        or {}
+                    ).get("planner_algorithm", "hybrid_astar")
+                ),
                 "relaxed_analytic_connector": "relaxed Reeds-Shepp" in str(approach_result.message),
             }
+            approach_algorithm = terminal_info[
+                "approach_planner_algorithm"
+            ]
+            approach_label = {
+                "hjba_star": "HJBA*",
+                "la3t_star": "LA3T*",
+            }.get(approach_algorithm, "Hybrid A*")
             candidate_result = PlanResult(
                 True,
-                "Hybrid A* alignment plus constrained straight reverse docking ({})".format(
-                    approach_result.message
+                "{} alignment plus constrained straight reverse docking ({})".format(
+                    approach_label,
+                    approach_result.message,
                 ),
                 states,
                 total_expansions,
                 time.perf_counter() - started,
                 total_analytic,
                 min_clearance_m=float(min_clearance),
+                validation=dict(
+                    getattr(approach_result, "validation", {}) or {}
+                ),
                 terminal_dock=terminal_info,
             )
             quality = path_quality_metrics(states, self.vehicle)
@@ -1650,6 +1671,7 @@ class HybridAStarPlanner:
             total_expansions,
             time.perf_counter() - started,
             total_analytic,
+            validation=last_approach_validation,
             terminal_dock={
                 "enabled": True,
                 "mode": "aligned_zero_steer_reverse",

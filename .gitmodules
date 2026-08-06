@@ -1,0 +1,4 @@
+[submodule "third_party/HOPE"]
+	path = third_party/HOPE
+	url = https://github.com/jiamiya/HOPE.git
+	branch = main

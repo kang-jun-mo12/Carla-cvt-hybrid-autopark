@@ -1,0 +1,205 @@
+{
+  "spec_version": "rl-ogm-carla-static-v10-strict-100pct-group-mastery-sac",
+  "training_world": {
+    "source": "cvt_full_map_gt",
+    "carla_map": "Town05",
+    "slot_map": "C:/CARLA_DATA/collected_data_4cam_L/20260719_015619_940237/slot_map/parking_slots.json",
+    "slot_count": 60,
+    "slot_size_m": [5.0, 2.55],
+    "parking_types": ["perpendicular", "parallel"],
+    "paper_sampling_ratio": {"parallel": 20, "perpendicular": 50},
+    "parallel_map_adaptation": "paper_style_gap_on_real_town05_east_or_west_lot_boundary",
+    "ego_blueprint": "vehicle.tesla.model3",
+    "parked_vehicle_occupancy_fraction": [0.25, 0.70],
+    "stationary_pedestrian_count": [1, 6],
+    "stationary_pedestrian_radius_m": 0.3191538243
+  },
+  "training_schedule": {
+    "total_environment_steps": 500000,
+    "continue_past_total_until_final_mastery": true,
+    "warmup_steps": 10240,
+    "evaluation_every": 50000,
+    "evaluation_episodes": 12,
+    "final_evaluation_episodes": 100,
+    "checkpoint_every": 100000
+  },
+  "grid": {
+    "bounds_m": [-10.0, 10.0, -10.0, 10.0],
+    "resolution_m": 0.1,
+    "shape": [200, 200],
+    "channels": ["occupancy"],
+    "encoding": {"free": 0, "unknown": 127, "occupied": 255},
+    "target_representation": "relative_pose_vector",
+    "safety_and_clearance": "external_action_mask_and_collision_checker"
+  },
+  "action": {
+    "values": ["normalized_bicycle_steer", "signed_safe_speed_fraction"],
+    "steering_bins_for_envelope": 21,
+    "obstacle_distance_rays": 120,
+    "decision_dt_s": 0.5,
+    "integration_step_m": 0.05,
+    "forward_speed_mps": 1.2,
+    "reverse_speed_mps": 1.0
+  },
+  "hybrid": {
+    "connector": "reeds_shepp_plus_aligned_zero_steer_reverse",
+    "connector_radius_m": 10.0,
+    "connector_sample_m": 0.05,
+    "terminal_reverse_candidates_m": [1.25, 1.5, 1.8, 2.1],
+    "deployment_connector_min_decisions": 0,
+    "training_connector_min_decisions": 0,
+    "direct_connector_keep_probability": 0.25
+  },
+  "sac": {
+    "encoder_architecture": "hope_multimodal_transformer_v1",
+    "transformer": {
+      "network_ogm_shape": [64, 64],
+      "modality_tokens": ["obstacle_distance_120", "vehicle_and_target", "action_mask_42", "ogm"],
+      "token_dim": 128,
+      "layers": 1,
+      "attention_heads": 8,
+      "mlp_ratio": 1.0,
+      "positional_encoding": "learned_view_embedding",
+      "attention_backend": "pytorch_scaled_dot_product_attention"
+    },
+    "latent_dim": 128,
+    "batch_size": 32,
+    "replay_capacity": 10240,
+    "gamma": 0.98,
+    "n_step": 1,
+    "update_every": 10,
+    "updates_per_step": 1,
+    "policy_delay": 1,
+    "actor_lr": 0.000005,
+    "critic_lr": 0.000005,
+    "encoder_lr_scale": 1.0,
+    "target_entropy": -2.0,
+    "automatic_temperature": true,
+    "prioritized_replay": false,
+    "drq_translation_augmentation": false,
+    "amp_dtype": "bfloat16",
+    "compile_model": false,
+    "compile_mode": "default"
+  },
+  "scenario_generation": {
+    "feasibility": "physical_only_constructive_staged_omnidirectional_v6",
+    "acceptance_rule": "accept_if_exact_vehicle_kinematics_and_inference_ogm_collision_checker_certify_at_least_one_complete_route",
+    "rejection_rule": "reject_only_raster_or_kinematic_impossibility; never_require_hybrid_astar_success",
+    "hybrid_astar_generation_gate": false,
+    "paper_difficulty": {
+      "parallel": {
+        "Normal": "gap > max(L+1.0, 1.25L)",
+        "Complex": "gap > max(L+0.9, 1.20L)",
+        "Extreme": "gap > max(L+0.6, 1.10L)"
+      },
+      "perpendicular": {
+        "Normal": "drive_space > 7.0m and slot_width > W+0.85m",
+        "Complex": "drive_space > 6.0m and slot_width > W+0.4m",
+        "long_distance_complex": "start_to_goal > 15m when the local OGM contract permits"
+      },
+      "deployment_adjustment": "add ego safety margin plus half OGM-cell diagonal at both gap ends while preserving paper-equivalent physical slack"
+    },
+    "generation_order": [
+      "place_parked_vehicles",
+      "place_stationary_pedestrians",
+      "roll_outward_from_goal_while_avoiding_all_obstacles",
+      "reverse_witness",
+      "validate_complete_route_against_dilated_hard_safety"
+    ],
+    "start_pose_sampling": {
+      "position_bearing_bins": 12,
+      "relative_vehicle_yaw_bins": 12,
+      "independent_position_and_yaw": true,
+      "distance_bands_m": {
+        "near": [3.2, 4.4],
+        "medium": [4.4, 5.8],
+        "far": [5.8, 7.2]
+      },
+      "stage_order": [
+        "geometry_bootstrap_no_ped",
+        "perpendicular_core_no_ped",
+        "perpendicular_omni_no_ped",
+        "parallel_normal_no_ped",
+        "mixed_static_pedestrians",
+        "mixed_pedestrian_detours",
+        "full_extreme"
+      ],
+      "stage_mix": {
+        "perpendicular_core_no_ped": {
+          "parallel": 0.0,
+          "perpendicular_omnidirectional": 0.15,
+          "stationary_pedestrians": 0
+        },
+        "perpendicular_omni_no_ped": {
+          "parallel": 0.0,
+          "perpendicular_omnidirectional": 0.50,
+          "stationary_pedestrians": 0
+        },
+        "parallel_normal_no_ped": {
+          "parallel": 0.50,
+          "parallel_omnidirectional": 0.0,
+          "parallel_side_aligned": 0.15,
+          "stationary_pedestrians": 0
+        },
+        "mixed_static_pedestrians": {
+          "parallel": 0.2857142857,
+          "stationary_pedestrians_max": 2,
+          "forced_route_block_probability": 0.0
+        },
+        "mixed_pedestrian_detours": {
+          "parallel": 0.2857142857,
+          "stationary_pedestrians_max": 4,
+          "forced_route_block_probability": 0.35
+        },
+        "full_extreme": {
+          "parallel": 0.2857142857,
+          "perpendicular_omnidirectional": 0.45,
+          "parallel_omnidirectional": 0.45,
+          "parallel_side_aligned": 0.15,
+          "stationary_pedestrians_max": 6,
+          "forced_route_block_probability": 0.75
+        }
+      },
+      "acceptance": "requested sectors are targets; accept only an exact-collision-free reversible route and log the actual sectors"
+    },
+    "promotion_gate": {
+      "policy": "deterministic",
+      "direct_rs_samples_count": false,
+      "window_per_required_group": 100,
+      "required_success_rate_per_group": 1.0,
+      "omnidirectional_requested_position_sector_coverage": "12/12",
+      "omnidirectional_requested_yaw_sector_coverage": "12/12",
+      "failure_behavior": "a failed probe remains in that group rolling window and blocks promotion until displaced by 100-percent results",
+      "final_stage_behavior": "continue beyond nominal total_environment_steps until every required Extreme group passes"
+    },
+    "pedestrian_route_block_probability_by_stage": [0.0, 0.0, 0.0, 0.0, 0.0, 0.35, 0.75],
+    "pedestrian_detour_acceptance_contract": [
+      "same_start_rs_succeeds_without_pedestrians",
+      "same_start_rs_fails_with_pedestrians",
+      "complete_constructive_route_succeeds_with_pedestrians"
+    ],
+    "parallel_stationary_pedestrian_cap": {"Normal": 3, "Complex": 3, "Extreme": 2},
+    "benchmark_intent": "retain feasible scenarios that tuned Hybrid A* fails so RL-OGM can be compared on the hard tail",
+    "hybrid_astar_online_certification": false,
+    "workers": 8,
+    "prefetch": 24
+  },
+  "encoder_pretraining": {
+    "enabled_for_default_run": false,
+    "format": "rl-ogm-encoder-pretrain-v1",
+    "scenes": 20000,
+    "epochs": 30,
+    "batch_size": 128,
+    "mask_ratio": 0.55,
+    "objectives": [
+      "masked_occupancy_reconstruction",
+      "physical_clearance_regression",
+      "rs_connector_feasibility",
+      "rs_connector_cost",
+      "rs_first_action"
+    ],
+    "note": "HOPE reports only a minor SAC effect; the lightweight encoder is trained end-to-end by default"
+  },
+  "dynamic_objects": false,
+  "deployment_fallback_counts_as_rl_success": false
+}

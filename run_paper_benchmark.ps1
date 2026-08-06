@@ -11,6 +11,9 @@ param(
     [string] $EpisodeIds = "",
     [ValidateRange(100, 300000)]
     [double] $HybridPathTimeMs = 30000,
+    [ValidateSet("hybrid_astar", "hjba_star", "li_iterative_ocp", "la3t_star", "rl_ogm")]
+    [string] $ParkingPlanner = "hybrid_astar",
+    [string] $RLOGMCheckpoint = "",
     [switch] $StartCarla,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]] $ExtraArgs
@@ -106,8 +109,16 @@ $arguments = @(
     "--hybrid-path-time-ms",
     $HybridPathTimeMs.ToString(
         [System.Globalization.CultureInfo]::InvariantCulture
-    )
+    ),
+    "--parking-planner", $ParkingPlanner
 )
+if ($ParkingPlanner -eq "rl_ogm") {
+    if (-not $RLOGMCheckpoint -or -not (Test-Path -LiteralPath $RLOGMCheckpoint)) {
+        throw "RL-OGM benchmark requires -RLOGMCheckpoint <latest.pt>."
+    }
+    $RLOGMCheckpoint = (Resolve-Path -LiteralPath $RLOGMCheckpoint).Path
+    $arguments += @("--rl-ogm-checkpoint", $RLOGMCheckpoint)
+}
 if ($TestSlotIds) {
     $arguments += @("--test-slot-ids", $TestSlotIds)
 }
@@ -139,6 +150,7 @@ Write-Host "  checkpoint : $Checkpoint"
 Write-Host "  protocol   : $slotCount slots x 6 poses x $Repeats repeat(s)"
 Write-Host "  scene      : $SceneMode"
 Write-Host "  weather    : $WeatherSet"
+Write-Host "  planner    : $ParkingPlanner"
 Write-Host "  tasks      : $taskCount"
 Write-Host ""
 

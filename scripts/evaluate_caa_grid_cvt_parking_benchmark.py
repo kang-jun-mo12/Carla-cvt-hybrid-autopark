@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run paper-style parking protocols on the CVT + Hybrid A* system.
+"""Run paper-style parking protocols on the CVT multi-planner system.
 
 Core protocol:
 
@@ -36,6 +36,13 @@ import numpy as np
 import carla
 import parking_data_collector as pdc
 import run_caa_grid_cvt_parking_inference as live
+from advanced_parking_planners import (
+    PLANNER_HYBRID_ASTAR,
+    PLANNER_HJBA_STAR,
+    PLANNER_LA3T_STAR,
+    PLANNER_LI_ITERATIVE_OCP,
+    PLANNER_RL_OGM,
+)
 from carla_hybrid_path_follower import FollowerConfig, HybridPathFollower
 from hybrid_astar_bev_planner import vehicle_specs_from_actor
 from lidar_static_bev import (
@@ -155,6 +162,8 @@ def parse_args():
     parser.add_argument("--no-load-world", action="store_true")
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--checkpoint", default=live.DEFAULT_MODEL5_CHECKPOINT)
+    parser.add_argument("--rl-ogm-checkpoint", default="")
+    parser.add_argument("--rl-ogm-stochastic-candidates", type=int, default=0)
     parser.add_argument("--worker-mode", choices=("wsl", "windows"), default="windows")
     parser.add_argument("--wsl-distro", default="Ubuntu-24.04")
     parser.add_argument("--wsl-user", default="root")
@@ -205,11 +214,22 @@ def parse_args():
     parser.add_argument("--lidar-static-slot-min-cells", type=int, default=6)
     parser.add_argument("--hybrid-path-time-ms", type=float, default=30000.0)
     parser.add_argument(
+        "--parking-planner",
+        choices=(
+            PLANNER_HYBRID_ASTAR,
+            PLANNER_HJBA_STAR,
+            PLANNER_LI_ITERATIVE_OCP,
+            PLANNER_LA3T_STAR,
+            PLANNER_RL_OGM,
+        ),
+        default=PLANNER_HYBRID_ASTAR,
+    )
+    parser.add_argument(
         "--initial-start-direction",
         type=int,
         choices=(-1, 1),
         default=1,
-        help="Initial Hybrid A* gear; -1 is useful for topology diagnostics.",
+        help="Initial planner gear; -1 is useful for topology diagnostics.",
     )
     parser.add_argument("--auto-forward-speed-kmh", type=float, default=7.5)
     parser.add_argument("--auto-reverse-speed-kmh", type=float, default=7.5)
@@ -1022,8 +1042,11 @@ def make_timeout_row(
     inference_time_s=None,
     planner_time_s=None,
     collision_events=None,
+    plan=None,
 ):
     collision_events = list(collision_events or [])
+    plan = dict(plan or {})
+    quality = dict(plan.get("path_quality") or {})
     _inward, _right, target_yaw = slot_axes(target_slot)
     errors = pose_errors(
         float(transform.location.x),
@@ -1053,6 +1076,27 @@ def make_timeout_row(
         **errors,
         "inference_time_s": "" if inference_time_s is None else float(inference_time_s),
         "planner_time_s": "" if planner_time_s is None else float(planner_time_s),
+        "planner_algorithm": str(
+            plan.get(
+                "planner_algorithm",
+                getattr(args, "parking_planner", PLANNER_HYBRID_ASTAR),
+            )
+        ),
+        "planner_kind": str(plan.get("planner_kind", "")),
+        "planning_budget_s": plan.get("planning_budget_s", ""),
+        "planner_expansions": plan.get("planner_expansions", ""),
+        "analytic_expansions": plan.get("analytic_expansions", ""),
+        "path_length_m": plan.get("path_length_m", ""),
+        "min_clearance_m": plan.get("min_clearance_m", ""),
+        "gear_switches": quality.get("gear_switches", ""),
+        "steering_total_variation_deg": quality.get(
+            "steering_total_variation_deg", ""
+        ),
+        "planner_diagnostics_json": json.dumps(
+            plan.get("planner_diagnostics") or {},
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
         "collision_count": int(len(collision_events)),
         "max_collision_impulse": max_collision_impulse(collision_events),
         "outcome": "collision" if collision_events else "timeout",
@@ -1331,7 +1375,8 @@ def run_driving_episode(
                 -previous_direction,
             ):
                 direction_started = time.perf_counter()
-                candidate_plan = plan_live_cvt_prediction(
+                candidate_plan = live.plan_live_selected_planner(
+                    conn,
                     prediction,
                     vehicle_specs=vehicle_specs,
                     bev_cfg=live.BEV_CFG,
@@ -1353,6 +1398,14 @@ def run_driving_episode(
                     compare_opposite_start=False,
                     goal_yaw_override_deg=active_plan.get(
                         "goal_yaw_deg"
+                    ),
+                    planner_algorithm=getattr(
+                        args,
+                        "parking_planner",
+                        PLANNER_HYBRID_ASTAR,
+                    ),
+                    stochastic_candidates=int(
+                        args.rl_ogm_stochastic_candidates
                     ),
                 )
                 direction_attempts.append(
@@ -1574,7 +1627,10 @@ def complete_episode_row(
     planner_time_s,
     worker_status,
     map_name,
+    plan=None,
 ):
+    plan = dict(plan or {})
+    quality = dict(plan.get("path_quality") or {})
     transform = vehicle.get_transform()
     _inward, _right, target_yaw = slot_axes(target_slot)
     target_errors = pose_errors(
@@ -1620,6 +1676,27 @@ def complete_episode_row(
         **target_errors,
         "inference_time_s": float(inference_time_s),
         "planner_time_s": float(planner_time_s),
+        "planner_algorithm": str(
+            plan.get(
+                "planner_algorithm",
+                getattr(args, "parking_planner", PLANNER_HYBRID_ASTAR),
+            )
+        ),
+        "planner_kind": str(plan.get("planner_kind", "")),
+        "planning_budget_s": plan.get("planning_budget_s", ""),
+        "planner_expansions": plan.get("planner_expansions", ""),
+        "analytic_expansions": plan.get("analytic_expansions", ""),
+        "path_length_m": plan.get("path_length_m", ""),
+        "min_clearance_m": plan.get("min_clearance_m", ""),
+        "gear_switches": quality.get("gear_switches", ""),
+        "steering_total_variation_deg": quality.get(
+            "steering_total_variation_deg", ""
+        ),
+        "planner_diagnostics_json": json.dumps(
+            plan.get("planner_diagnostics") or {},
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
         "collision_count": int(len(collision_events)),
         "max_collision_impulse": max_collision_impulse(collision_events),
         "outcome": outcome,
@@ -1850,7 +1927,7 @@ def main():
             )
 
         if str(args.scene_mode) == "collection-fixed":
-            scene_vehicles = pdc.spawn_parked_vehicles(world, bp_lib)
+            scene_vehicles = pdc.spawn_parked_vehicles(client, world, bp_lib)
             print(
                 "[BENCHMARK] collection-fixed scene: spawned={} baked-in={} "
                 "randomized=0".format(
@@ -2161,7 +2238,8 @@ def main():
                             z=0.0,
                         )[:, :2].tolist()
                     )
-                    plan = plan_live_cvt_prediction(
+                    plan = live.plan_live_selected_planner(
+                        conn,
                         prediction,
                         vehicle_specs=vehicle_specs,
                         bev_cfg=live.BEV_CFG,
@@ -2179,6 +2257,14 @@ def main():
                         initial_speed_kmh=0.0,
                         parking_boundary_polygon_xy=(
                             parking_boundary_polygon_xy
+                        ),
+                        planner_algorithm=getattr(
+                            args,
+                            "parking_planner",
+                            PLANNER_HYBRID_ASTAR,
+                        ),
+                        stochastic_candidates=int(
+                            args.rl_ogm_stochastic_candidates
                         ),
                     )
                     planner_time_s = float(plan.get("elapsed_s", 0.0))
@@ -2212,6 +2298,7 @@ def main():
                             "planner_failure: {}".format(plan.get("message", "")),
                             inference_time_s=inference_time_s,
                             planner_time_s=planner_time_s,
+                            plan=plan,
                         )
                     else:
                         run_result = run_driving_episode(
@@ -2283,6 +2370,7 @@ def main():
                             planner_time_s,
                             worker_status,
                             map_name,
+                            plan=plan,
                         )
             except Exception as exc:
                 row = make_timeout_row(

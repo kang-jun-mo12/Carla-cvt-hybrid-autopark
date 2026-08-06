@@ -51,6 +51,22 @@ CAMERA_STD = np.asarray([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", default=str(DEFAULT_CHECKPOINT))
+    parser.add_argument(
+        "--checkpoint-model4",
+        default="",
+        help="optional CVT Model 4 checkpoint available for runtime switching",
+    )
+    parser.add_argument(
+        "--checkpoint-model5",
+        default="",
+        help="optional CVT Model 5 checkpoint available for runtime switching",
+    )
+    parser.add_argument(
+        "--initial-model-id",
+        choices=("4", "5"),
+        default="5",
+        help="model id represented by --checkpoint at worker startup",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=47673)
     parser.add_argument("--authkey", default=DEFAULT_AUTHKEY.decode("ascii"))
@@ -80,6 +96,18 @@ def parse_args():
     parser.add_argument("--seg-refine-min-support", type=float, default=0.45)
     parser.add_argument("--seg-refine-max-area", type=float, default=34.0)
     parser.add_argument("--no-shape-filter", action="store_true")
+    parser.add_argument(
+        "--rl-ogm-checkpoint",
+        default="",
+        help="optional static RL-OGM SAC checkpoint loaded beside the CVT model",
+    )
+    parser.add_argument("--rl-ogm-stochastic-candidates", type=int, default=0)
+    parser.add_argument(
+        "--hope-checkpoint",
+        default="",
+        help="optional original-HOPE Tesla SAC checkpoint loaded beside the CVT model",
+    )
+    parser.add_argument("--hope-stochastic-candidates", type=int, default=3)
     parser.add_argument("--load-only", action="store_true")
     return parser.parse_args()
 
@@ -134,15 +162,27 @@ def load_model(args):
     return load_model_from_path(args.checkpoint, device)
 
 
-def model_status(model, cfg, calibration, checkpoint, checkpoint_path=None):
+def model_status(
+    model,
+    cfg,
+    calibration,
+    checkpoint,
+    checkpoint_path=None,
+    model_id=None,
+    model_registry=None,
+):
     return {
         "ok": True,
+        "model_id": str(model_id or ""),
         "epoch": checkpoint.get("epoch"),
         "val_loss": checkpoint.get("val_loss"),
         "device": str(next(model.parameters()).device),
         "backbone": cfg.backbone,
         "camera": calibration.get("camera", {}),
         "checkpoint": str(checkpoint_path or ""),
+        "available_model_ids": sorted(
+            str(key) for key in (model_registry or {}).keys()
+        ),
         "target_schema": {
             "class_names": [
                 item.strip()
@@ -826,6 +866,85 @@ def predict_message(model, cfg, device, msg, args):
 def serve(args):
     model, cfg, calibration, checkpoint, device = load_model(args)
     checkpoint_path = str(args.checkpoint)
+    current_model_id = str(args.initial_model_id)
+    model_registry = {}
+    for model_id, path in (
+        ("4", args.checkpoint_model4),
+        ("5", args.checkpoint_model5),
+    ):
+        if str(path or "").strip():
+            resolved = Path(path).resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(
+                    "CVT Model {} checkpoint not found: {}".format(
+                        model_id, resolved
+                    )
+                )
+            model_registry[model_id] = str(resolved)
+    model_registry.setdefault(
+        current_model_id,
+        str(Path(checkpoint_path).resolve()),
+    )
+    rl_ogm = None
+    rl_ogm_error = ""
+    if str(args.rl_ogm_checkpoint).strip():
+        try:
+            from rl_ogm.worker_api import RLOGMWorkerAPI
+
+            rl_ogm = RLOGMWorkerAPI(
+                args.rl_ogm_checkpoint,
+                device=str(device),
+                stochastic_candidates=args.rl_ogm_stochastic_candidates,
+            )
+            print(
+                "[worker] loaded RL-OGM checkpoint={} sha256={}".format(
+                    args.rl_ogm_checkpoint,
+                    rl_ogm.policy.checkpoint_sha256,
+                ),
+                flush=True,
+            )
+        except Exception as exc:
+            rl_ogm_error = "{}\n{}".format(exc, traceback.format_exc())
+            raise RuntimeError("failed to load RL-OGM checkpoint: {}".format(exc))
+    hope_original = None
+    hope_original_error = ""
+    if str(args.hope_checkpoint).strip():
+        try:
+            from hope_original.worker_api import OriginalHopeWorkerAPI
+
+            hope_original = OriginalHopeWorkerAPI(
+                args.hope_checkpoint,
+                device=str(device),
+                stochastic_candidates=args.hope_stochastic_candidates,
+            )
+            print(
+                "[worker] loaded original HOPE checkpoint={} sha256={}".format(
+                    args.hope_checkpoint,
+                    hope_original.policy.checkpoint_sha256,
+                ),
+                flush=True,
+            )
+        except Exception as exc:
+            hope_original_error = "{}\n{}".format(exc, traceback.format_exc())
+            raise RuntimeError("failed to load original HOPE checkpoint: {}".format(exc))
+    try:
+        from li_iterative_planner import li_iterative_status
+
+        li_status = li_iterative_status()
+    except Exception as exc:
+        li_status = {
+            "ok": False,
+            "available": False,
+            "error": "{}\n{}".format(exc, traceback.format_exc()),
+        }
+    print(
+        "[worker] Li iterative OCP available={} solver={} error={}".format(
+            bool(li_status.get("available", False)),
+            li_status.get("solver", ""),
+            li_status.get("error", ""),
+        ),
+        flush=True,
+    )
     if args.load_only:
         return 0
     listener = Listener((args.host, args.port), authkey=args.authkey.encode("utf-8"))
@@ -843,12 +962,225 @@ def serve(args):
                         break
                     cmd = msg.get("cmd")
                     if cmd == "ping":
-                        conn.send(model_status(model, cfg, calibration, checkpoint, checkpoint_path))
+                        status = model_status(
+                            model,
+                            cfg,
+                            calibration,
+                            checkpoint,
+                            checkpoint_path,
+                            model_id=current_model_id,
+                            model_registry=model_registry,
+                        )
+                        status["rl_ogm"] = (
+                            rl_ogm.status()
+                            if rl_ogm is not None
+                            else {"ok": not bool(rl_ogm_error), "available": False, "error": rl_ogm_error}
+                        )
+                        status["hope_original"] = (
+                            hope_original.status()
+                            if hope_original is not None
+                            else {
+                                "ok": not bool(hope_original_error),
+                                "available": False,
+                                "error": hope_original_error,
+                            }
+                        )
+                        status["li_iterative_ocp"] = dict(li_status)
+                        conn.send(status)
+                    elif cmd == "switch_cvt_model":
+                        target_model_id = str(msg.get("model_id", "")).strip()
+                        target_checkpoint = model_registry.get(target_model_id)
+                        if target_checkpoint is None:
+                            conn.send(
+                                {
+                                    "ok": False,
+                                    "error": "CVT Model {} is not configured".format(
+                                        target_model_id
+                                    ),
+                                    "available_model_ids": sorted(
+                                        model_registry.keys()
+                                    ),
+                                }
+                            )
+                            continue
+                        switch_started = time.perf_counter()
+                        if target_model_id != current_model_id:
+                            try:
+                                (
+                                    next_model,
+                                    next_cfg,
+                                    next_calibration,
+                                    next_checkpoint,
+                                    _next_device,
+                                ) = load_model_from_path(
+                                    target_checkpoint,
+                                    device,
+                                )
+                                previous_model = model
+                                model = next_model
+                                cfg = next_cfg
+                                calibration = next_calibration
+                                checkpoint = next_checkpoint
+                                checkpoint_path = str(target_checkpoint)
+                                current_model_id = target_model_id
+                                del previous_model
+                                if device.type == "cuda":
+                                    torch.cuda.empty_cache()
+                            except Exception as exc:
+                                conn.send(
+                                    {
+                                        "ok": False,
+                                        "error": str(exc),
+                                        "traceback": traceback.format_exc(),
+                                        "model_id": current_model_id,
+                                    }
+                                )
+                                continue
+                        status = model_status(
+                            model,
+                            cfg,
+                            calibration,
+                            checkpoint,
+                            checkpoint_path,
+                            model_id=current_model_id,
+                            model_registry=model_registry,
+                        )
+                        status["switch_latency_ms"] = 1000.0 * (
+                            time.perf_counter() - switch_started
+                        )
+                        conn.send(status)
                     elif cmd == "predict":
                         try:
-                            conn.send(predict_message(model, cfg, device, msg, args))
+                            result = predict_message(
+                                model, cfg, device, msg, args
+                            )
+                            result["model_id"] = current_model_id
+                            result["model_epoch"] = checkpoint.get("epoch")
+                            conn.send(result)
                         except Exception as exc:
                             conn.send({"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+                    elif cmd == "rl_ogm_status":
+                        if rl_ogm is None:
+                            conn.send({"ok": False, "available": False, "error": rl_ogm_error or "RL-OGM checkpoint was not configured"})
+                        else:
+                            conn.send(rl_ogm.status())
+                    elif cmd == "rl_ogm_plan":
+                        if rl_ogm is None:
+                            conn.send({"ok": False, "error": "RL-OGM checkpoint was not configured"})
+                        else:
+                            try:
+                                conn.send(rl_ogm.plan(msg))
+                            except Exception as exc:
+                                conn.send({"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+                    elif cmd == "li_iterative_status":
+                        conn.send(dict(li_status))
+                    elif cmd == "li_iterative_plan":
+                        if not bool(li_status.get("available", False)):
+                            conn.send(
+                                {
+                                    "ok": False,
+                                    "trackable": False,
+                                    "planner_algorithm": "li_iterative_ocp",
+                                    "message": li_status.get(
+                                        "error",
+                                        "Li iterative OCP solver is unavailable",
+                                    ),
+                                    "path_xy": [],
+                                }
+                            )
+                        else:
+                            try:
+                                from live_cvt_hybrid_astar import plan_live_cvt_prediction
+
+                                conn.send(
+                                    plan_live_cvt_prediction(
+                                        msg.get("prediction"),
+                                        vehicle_specs=msg.get("vehicle_specs"),
+                                        bev_cfg=msg.get("bev_cfg"),
+                                        max_time_s=float(msg.get("max_time_s", 4.0)),
+                                        start_direction=int(msg.get("start_direction", 1)),
+                                        target_slot=msg.get("target_slot"),
+                                        forward_speed_kmh=float(msg.get("forward_speed_kmh", 7.5)),
+                                        reverse_speed_kmh=float(msg.get("reverse_speed_kmh", 7.5)),
+                                        terminal_speed_kmh=float(msg.get("terminal_speed_kmh", 2.8)),
+                                        terminal_alignment_speed_kmh=float(
+                                            msg.get("terminal_alignment_speed_kmh", 2.2)
+                                        ),
+                                        initial_speed_kmh=float(msg.get("initial_speed_kmh", 0.0)),
+                                        parking_boundary_polygon_xy=msg.get(
+                                            "parking_boundary_polygon_xy"
+                                        ),
+                                        start_pose=msg.get("start_pose"),
+                                        compare_opposite_start=bool(
+                                            msg.get("compare_opposite_start", True)
+                                        ),
+                                        goal_yaw_override_deg=msg.get(
+                                            "goal_yaw_override_deg"
+                                        ),
+                                        planner_algorithm="li_iterative_ocp",
+                                    )
+                                )
+                            except Exception as exc:
+                                conn.send(
+                                    {
+                                        "ok": False,
+                                        "trackable": False,
+                                        "planner_algorithm": "li_iterative_ocp",
+                                        "message": str(exc),
+                                        "path_xy": [],
+                                        "traceback": traceback.format_exc(),
+                                    }
+                                )
+                    elif cmd == "hope_original_status":
+                        if hope_original is None:
+                            conn.send(
+                                {
+                                    "ok": False,
+                                    "available": False,
+                                    "error": hope_original_error
+                                    or "original HOPE checkpoint was not configured",
+                                }
+                            )
+                        else:
+                            conn.send(hope_original.status())
+                    elif cmd == "hope_original_plan":
+                        if hope_original is None:
+                            conn.send(
+                                {
+                                    "ok": False,
+                                    "error": "original HOPE checkpoint was not configured",
+                                }
+                            )
+                        else:
+                            try:
+                                conn.send(hope_original.plan(msg))
+                            except Exception as exc:
+                                conn.send(
+                                    {
+                                        "ok": False,
+                                        "error": str(exc),
+                                        "traceback": traceback.format_exc(),
+                                    }
+                                )
+                    elif cmd == "hope_original_decide":
+                        if hope_original is None:
+                            conn.send(
+                                {
+                                    "ok": False,
+                                    "error": "original HOPE checkpoint was not configured",
+                                }
+                            )
+                        else:
+                            try:
+                                conn.send(hope_original.decide(msg))
+                            except Exception as exc:
+                                conn.send(
+                                    {
+                                        "ok": False,
+                                        "error": str(exc),
+                                        "traceback": traceback.format_exc(),
+                                    }
+                                )
                     elif cmd == "close":
                         conn.send({"ok": True})
                         break

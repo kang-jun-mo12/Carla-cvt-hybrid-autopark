@@ -1,0 +1,5 @@
+numpy>=1.24
+Pillow>=9.5
+torch>=2.1
+# Target Windows training stack: PyTorch 2.11 uses Triton 3.6.
+triton-windows>=3.6,<3.7; sys_platform == "win32"

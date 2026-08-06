@@ -92,6 +92,24 @@ class ParkingBenchmarkTests(unittest.TestCase):
                     "elapsed_s": 0.5,
                 }
             )
+            # A later HOPE decision is expressed in the current ego frame.
+            # Its local x=0.5 target at world x=1.5 is still the same fixed
+            # world x=2.0 target and must not be interpreted from BEV0.
+            recorder.update_from_plan(
+                {
+                    "target_slot": {
+                        "id": "slot-7",
+                        "center_xy": [0.5, 0.0],
+                    },
+                    "selected_slot_center_xy": [0.5, 0.0],
+                    "goal_yaw_deg": 0.0,
+                    "elapsed_s": 0.2,
+                },
+                plan_origin_transform=transform(x=1.5),
+            )
+            self.assertAlmostEqual(
+                recorder.active["target"]["x"], 2.0, places=6
+            )
             row = recorder.finish(
                 transform(x=2.1, y=0.2, yaw_deg=2.0),
                 end_wall_time=120.0,

@@ -1,0 +1,8 @@
+# Keep the existing CUDA-specific PyTorch installation in .venv-train311.
+# Paper environment: Python 3.9, PyTorch 2.6.0, SB3 2.2.1.  This project uses
+# Python 3.11 and its existing CUDA build while pinning the published SB3 API.
+numpy>=1.24,<2.0
+gymnasium==0.29.1
+stable-baselines3==2.2.1
+tensorboard>=2.15
+

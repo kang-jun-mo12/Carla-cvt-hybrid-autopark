@@ -1,0 +1,42 @@
+{
+  "date": "2026-07-30",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "pytorch": "2.11.0+cu128",
+  "model": "multiscale_spatial_transformer_v1",
+  "conditions": {
+    "checkpoint_format": "rl-ogm-static-sac-v4-pretrained-single-ogm-transformer",
+    "raster_channels": 1,
+    "raster_shape": [1, 200, 200],
+    "compiled": true,
+    "amp_dtype": "bfloat16",
+    "policy_delay": 2,
+    "critic_current_feature_reuse": true,
+    "drq_translation_augmentation": false,
+    "warmup_updates": 2,
+    "measured_updates": 6
+  },
+  "results": [
+    {
+      "batch_size": 128,
+      "mean_update_s": 0.15503583328487971,
+      "median_update_s": 0.15485814993735403,
+      "updates_per_s": 6.450121748063824,
+      "batch_samples_per_s": 825.6155837521695,
+      "peak_allocated_mib": 4374.6611328125
+    },
+    {
+      "batch_size": 256,
+      "mean_update_s": 0.30243256664834917,
+      "median_update_s": 0.3024312501074746,
+      "updates_per_s": 3.3065222144635675,
+      "batch_samples_per_s": 846.4696869026733,
+      "peak_allocated_mib": 8424.46142578125
+    }
+  ],
+  "comparison": {
+    "batch_128_latency_reduction_percent": 48.7370573205675,
+    "batch_128_memory_reduction_percent": 48.0719192395517,
+    "batch_256_sample_throughput_gain_percent": 2.525885358865,
+    "selected_default_batch_size": 128
+  }
+}

@@ -1,0 +1,5 @@
+numpy>=1.24
+Pillow>=9.5
+shapely>=2.0
+torch>=2.1
+triton-windows>=3.6,<3.7; sys_platform == "win32"
